@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-metrics"
+version = "0.0.0"
+edition = "2021"
+description = "Metrics collection and TSDB for rollout analysis and autoscaling (Phase 2)."
+publish = false
