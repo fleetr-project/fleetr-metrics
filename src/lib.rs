@@ -511,7 +511,9 @@ impl Store {
                                 // raw points that were still inside the
                                 // raw window this time.
                                 Kind::Gauge => Point {
-                                    timestamp_ms: bucket * width,
+                                    // Saturating: near i64::MIN the true
+                                    // bucket start lies below i64::MIN.
+                                    timestamp_ms: bucket.saturating_mul(width),
                                     value: sum,
                                     weight,
                                     folded: true,
@@ -593,7 +595,9 @@ impl Store {
         let increase = self.increase(key, start_ms, end_ms)?;
         let (_, points) = self.points_in(key, start_ms, end_ms)?;
         let points: Vec<Point> = points.collect();
-        let span_ms = points.last()?.timestamp_ms - points.first()?.timestamp_ms;
+        // Widen before subtracting: the span of an i64::MIN..=i64::MAX
+        // counter does not fit in i64.
+        let span_ms = points.last()?.timestamp_ms as i128 - points.first()?.timestamp_ms as i128;
         if span_ms <= 0 {
             return None;
         }
@@ -775,7 +779,8 @@ pub fn evaluate_error_ratio(
     rule: &AnalysisRule,
     now_ms: i64,
 ) -> Verdict {
-    let start = now_ms - rule.window_ms;
+    // Saturating: the window start underflows at now_ms = i64::MIN.
+    let start = now_ms.saturating_sub(rule.window_ms);
     let samples = store
         .increase(total, start, now_ms)
         .map(|inc| inc.max(0.0) as u64)
@@ -802,7 +807,8 @@ pub fn evaluate_quantile(
     rule: &AnalysisRule,
     now_ms: i64,
 ) -> Verdict {
-    let start = now_ms - rule.window_ms;
+    // Saturating: the window start underflows at now_ms = i64::MIN.
+    let start = now_ms.saturating_sub(rule.window_ms);
     let samples = store.observation_count(key, start, now_ms);
     match store.quantile_estimate(key, q, start, now_ms) {
         Some((lower_bound, true)) => {
@@ -1479,6 +1485,71 @@ mod tests {
             store.gauge_mean(&gauge_key, i64::MAX, i64::MAX).unwrap(),
             2.0,
             1e-9,
+        );
+    }
+
+    #[test]
+    fn gauge_folding_near_i64_min_does_not_overflow_and_keeps_mean() {
+        // Regression (review of PR #4): the folded bucket timestamp
+        // `bucket * width` underflows for points near i64::MIN, because
+        // the true bucket start lies below i64::MIN. It must saturate
+        // to i64::MIN instead of panicking, and the mean must survive.
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 1_000,
+            downsample_bucket_ms: 300_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("load");
+        gauge(&mut store, &k, i64::MIN, 10.0);
+        gauge(&mut store, &k, i64::MIN + 1, 20.0);
+        store.compact(i64::MIN + 2_000);
+        approx(
+            store.gauge_mean(&k, i64::MIN, i64::MAX).unwrap(),
+            15.0,
+            1e-9,
+        );
+        // The folded point sits at the saturated bucket start.
+        approx(
+            store.gauge_mean(&k, i64::MIN, i64::MIN).unwrap(),
+            15.0,
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn rate_over_extreme_span_does_not_overflow() {
+        // Regression (review of PR #4): `last - first` overflows for a
+        // counter spanning i64::MIN..=i64::MAX. The span is 2^64 - 1 ms,
+        // so an increase of 1000 is a rate of about 5.421e-14 per second:
+        // tiny but positive, never a panic or a wrapped negative span.
+        let mut store = Store::new(Config::default());
+        let k = key("requests_total");
+        counter(&mut store, &k, i64::MIN, 0.0);
+        counter(&mut store, &k, i64::MAX, 1_000.0);
+        let rate = store.rate(&k, i64::MIN, i64::MAX).unwrap();
+        approx(rate, 5.421_010_862_427_522e-14, 1e-20);
+    }
+
+    #[test]
+    fn evaluators_at_i64_min_do_not_overflow() {
+        // The evaluation window start `now - window_ms` underflows at
+        // now = i64::MIN; it must saturate, yielding insufficient-data
+        // on an empty store rather than panicking.
+        let store = Store::new(Config::default());
+        let rule = AnalysisRule {
+            threshold: 0.5,
+            window_ms: 60_000,
+            min_samples: 1,
+        };
+        assert_eq!(
+            evaluate_error_ratio(&store, &key("errors"), &key("total"), &rule, i64::MIN),
+            Verdict::InsufficientData { samples: 0 }
+        );
+        assert_eq!(
+            evaluate_quantile(&store, &key("latency"), 0.99, &rule, i64::MIN),
+            Verdict::InsufficientData { samples: 0 }
         );
     }
 }
