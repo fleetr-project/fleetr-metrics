@@ -172,18 +172,25 @@ impl Default for Config {
     }
 }
 
-/// One stored counter/gauge point. Raw points have `weight == 1` and
-/// `value` is the sample. A downsampled gauge bucket keeps `value` as the
-/// *sum* of its samples and `weight` as their count, so re-folding it
-/// together with later raw points (periodic compaction sweeping across a
-/// bucket, or a late out-of-order point landing in a folded bucket) still
-/// yields the true mean instead of an unweighted mean of means. Counter
-/// points always have weight 1 and `value` is the counter reading.
+/// One stored counter/gauge point. Raw points have `folded == false`,
+/// `weight == 1`, and `value` is the sample. A downsampled gauge bucket
+/// has `folded == true`, keeps `value` as the *sum* of its samples and
+/// `weight` as their count, so re-folding it together with later raw
+/// points (periodic compaction sweeping across a bucket, or a late
+/// out-of-order point landing in a folded bucket) still yields the true
+/// mean instead of an unweighted mean of means. `folded` is explicit
+/// rather than inferred from `weight > 1`: a bucket folded from exactly
+/// one sample has weight 1 but is still an aggregate, and a late point
+/// landing on its timestamp must join it, not replace it. Counter points
+/// are never folded aggregates (compaction keeps the bucket's last raw
+/// point), so they always have `folded == false`, weight 1, and `value`
+/// is the counter reading.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Point {
     timestamp_ms: i64,
     value: f64,
     weight: u64,
+    folded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -291,10 +298,16 @@ impl Store {
                 match points.binary_search_by_key(&sample.timestamp_ms, |p| p.timestamp_ms) {
                     // Redelivery of a raw point replaces it (idempotent).
                     // A point landing exactly on a folded gauge bucket
-                    // (weight > 1) cannot be a redelivery of one retained
-                    // sample -- the originals are gone -- so it is folded
-                    // into the bucket aggregate as one more sample.
-                    Ok(i) if points[i].weight > 1 => {
+                    // cannot be a redelivery of one retained sample --
+                    // the originals are gone -- so it is folded into the
+                    // bucket aggregate as one more sample. This holds
+                    // even when the bucket was folded from a single
+                    // sample (weight 1): `folded`, not the weight, is
+                    // what distinguishes an aggregate from a raw point.
+                    // Trade-off, accepted uniformly: a true redelivery
+                    // of a sample whose timestamp equals the bucket
+                    // start joins the aggregate instead of replacing.
+                    Ok(i) if points[i].folded => {
                         points[i].value += sample.value;
                         points[i].weight += 1;
                     }
@@ -305,6 +318,7 @@ impl Store {
                             timestamp_ms: sample.timestamp_ms,
                             value: sample.value,
                             weight: 1,
+                            folded: false,
                         },
                     ),
                 }
@@ -428,6 +442,7 @@ impl Store {
                                     timestamp_ms: bucket * width,
                                     value: sum,
                                     weight,
+                                    folded: true,
                                 },
                                 // Counter (Histogram never reaches here):
                                 // last value in the bucket, own timestamp.
@@ -586,9 +601,27 @@ impl Store {
     /// (assuming observations spread uniformly within a bucket). The
     /// result is therefore within one bucket width of the true quantile.
     /// If the quantile falls in the `+Inf` bucket, the highest finite
-    /// bound is returned as a lower bound. `None` for an empty window,
-    /// a non-histogram series, or `q` outside `[0, 1]`.
+    /// bound is returned as a lower bound (censored: the true quantile
+    /// is above it, by an unknown amount). Callers that must not treat
+    /// a lower bound as an exact measurement -- the analysis evaluator
+    /// -- go through `quantile_estimate`, which reports the censoring.
+    /// `None` for an empty window, a non-histogram series, or `q`
+    /// outside `[0, 1]`.
     pub fn quantile(&self, key: &SeriesKey, q: f64, start_ms: i64, end_ms: i64) -> Option<f64> {
+        self.quantile_estimate(key, q, start_ms, end_ms)
+            .map(|(value, _censored)| value)
+    }
+
+    /// [`Store::quantile`] plus whether the value is censored: `true`
+    /// when the quantile fell in the `+Inf` bucket and the value is
+    /// only a lower bound on the true quantile.
+    fn quantile_estimate(
+        &self,
+        key: &SeriesKey,
+        q: f64,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<(f64, bool)> {
         if !(0.0..=1.0).contains(&q) {
             return None;
         }
@@ -605,15 +638,15 @@ impl Store {
             if (cumulative as f64) >= rank && *count > 0 {
                 if i >= bounds.len() {
                     // +Inf bucket: only a lower bound is known.
-                    return bounds.last().copied();
+                    return bounds.last().copied().map(|bound| (bound, true));
                 }
                 let upper = bounds[i];
                 let lower = if i == 0 { 0.0 } else { bounds[i - 1] };
                 let fraction = (rank - before as f64) / *count as f64;
-                return Some(lower + fraction.clamp(0.0, 1.0) * (upper - lower));
+                return Some((lower + fraction.clamp(0.0, 1.0) * (upper - lower), false));
             }
         }
-        bounds.last().copied()
+        bounds.last().copied().map(|bound| (bound, true))
     }
 }
 
@@ -680,6 +713,16 @@ pub fn evaluate_error_ratio(
 }
 
 /// Quantile (e.g. p99 latency) analysis over the rule's window.
+///
+/// A quantile in the `+Inf` bucket is censored: only a lower bound is
+/// known, and the true quantile is above it by an unknown amount.
+/// Treating that bound as an exact measurement would declare Healthy
+/// whenever the threshold sits above the highest finite bound, however
+/// bad the true tail is -- the same broken safety property as a NaN
+/// threshold. So a censored quantile can only breach, and only when
+/// the lower bound itself is strictly above the threshold (then the
+/// true quantile certainly is too); otherwise it is insufficient-data,
+/// never healthy.
 pub fn evaluate_quantile(
     store: &Store,
     key: &SeriesKey,
@@ -689,8 +732,22 @@ pub fn evaluate_quantile(
 ) -> Verdict {
     let start = now_ms - rule.window_ms;
     let samples = store.observation_count(key, start, now_ms);
-    let value = store.quantile(key, q, start, now_ms);
-    evaluate(value, samples, rule)
+    match store.quantile_estimate(key, q, start, now_ms) {
+        Some((lower_bound, true)) => {
+            if samples >= rule.min_samples
+                && rule.threshold.is_finite()
+                && lower_bound > rule.threshold
+            {
+                Verdict::Breach {
+                    value: lower_bound,
+                    samples,
+                }
+            } else {
+                Verdict::InsufficientData { samples }
+            }
+        }
+        estimate => evaluate(estimate.map(|(value, _)| value), samples, rule),
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1183,97 @@ mod tests {
         assert!(matches!(
             evaluate_quantile(&store, &latency, 0.99, &p99_rule, 60_000),
             Verdict::Breach { samples: 200, .. }
+        ));
+    }
+
+    #[test]
+    fn gauge_late_point_on_single_sample_folded_bucket_joins_it() {
+        // Regression (review of PR #2): a bucket folded from exactly one
+        // sample has weight 1, so distinguishing folded buckets by
+        // `weight > 1` made it look like a raw point, and a late point
+        // on the bucket timestamp replaced it instead of joining the
+        // aggregate: mean 25.0 instead of the true 20.0.
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("load");
+        gauge(&mut store, &k, 2_000, 10.0);
+        gauge(&mut store, &k, 12_000, 20.0);
+        // Folds bucket [0, 10_000) from the single 2_000 sample to an
+        // aggregate at t=0 (sum 10, weight 1), and [10_000, 20_000)
+        // likewise at t=10_000.
+        store.compact(30_000);
+        approx(store.gauge_mean(&k, 0, 20_000).unwrap(), 15.0, 1e-9);
+        // A new late sample at the bucket timestamp is not a redelivery
+        // of the 2_000 sample; it joins the aggregate: (10+20+30)/3.
+        gauge(&mut store, &k, 0, 30.0);
+        approx(store.gauge_mean(&k, 0, 20_000).unwrap(), 20.0, 1e-9);
+        // And it survives the next compaction's re-fold.
+        store.compact(40_000);
+        approx(store.gauge_mean(&k, 0, 20_000).unwrap(), 20.0, 1e-9);
+    }
+
+    #[test]
+    fn censored_quantile_never_declares_healthy() {
+        // Regression (review of PR #2): 200 observations of 100.0 with
+        // default bounds put p99 in the +Inf bucket, where `quantile`
+        // returns the lower bound 10.0. Treating that bound as exact
+        // declared Healthy against a 20.0 threshold although the true
+        // p99 is 100.0.
+        let mut store = Store::new(Config::default());
+        let k = key("latency_seconds");
+        for _ in 0..200 {
+            store.observe(k.clone(), 0, 100.0).unwrap();
+        }
+        // The documented lower-bound return of `quantile` itself stands.
+        approx(store.quantile(&k, 0.99, 0, 0).unwrap(), 10.0, 1e-9);
+        let rule = |threshold: f64| AnalysisRule {
+            threshold,
+            window_ms: 60_000,
+            min_samples: 100,
+        };
+        // Threshold above the highest finite bound: the data cannot
+        // prove healthy (true p99 is far above), so insufficient-data.
+        assert_eq!(
+            evaluate_quantile(&store, &k, 0.99, &rule(20.0), 0),
+            Verdict::InsufficientData { samples: 200 }
+        );
+        // Threshold exactly at the bound: the bound is not strictly
+        // above it, so still no verdict either way.
+        assert_eq!(
+            evaluate_quantile(&store, &k, 0.99, &rule(10.0), 0),
+            Verdict::InsufficientData { samples: 200 }
+        );
+        // Threshold below the bound: the lower bound alone proves the
+        // true quantile breaches.
+        assert_eq!(
+            evaluate_quantile(&store, &k, 0.99, &rule(5.0), 0),
+            Verdict::Breach {
+                value: 10.0,
+                samples: 200
+            }
+        );
+        // Below min_samples even a provable breach stays insufficient.
+        let strict = AnalysisRule {
+            min_samples: 201,
+            ..rule(5.0)
+        };
+        assert_eq!(
+            evaluate_quantile(&store, &k, 0.99, &strict, 0),
+            Verdict::InsufficientData { samples: 200 }
+        );
+        // An uncensored quantile still declares healthy normally.
+        let fast = key("fast_seconds");
+        for _ in 0..200 {
+            store.observe(fast.clone(), 0, 0.05).unwrap();
+        }
+        assert!(matches!(
+            evaluate_quantile(&store, &fast, 0.99, &rule(1.0), 0),
+            Verdict::Healthy { samples: 200, .. }
         ));
     }
 }
