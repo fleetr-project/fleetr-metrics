@@ -85,9 +85,13 @@ core can be backed by disk without changing queries:
 - **Retention tiers** (defaults, all configurable): raw points 6h,
   downsampled points 7d total retention. `compact(now)` drops points
   older than retention, folds older-than-raw points into 5-minute
-  buckets (gauge: bucket sum+count, so re-folding a bucket that periodic
-  compaction only partly folded -- or that a late point landed in -- still
-  yields the true mean, never a mean of means; counter: last point of the
+  buckets (gauge: bucket sum+count with an explicit folded marker, so
+  re-folding a bucket that periodic compaction only partly folded -- or
+  that a late point landed in, including a bucket folded from a single
+  sample -- still yields the true mean, never a mean of means; a late
+  point on a folded bucket's timestamp joins the aggregate rather than
+  replacing it, so a true redelivery at exactly the bucket start is the
+  one accepted double-count; counter: last point of the
   bucket at its own timestamp, so rate stays meaningful), drops histogram time
   buckets that end before the retention cutoff, and removes series left
   empty.
@@ -134,9 +138,20 @@ the window ending at `now` returns exactly one of three verdicts:
   `min_samples` samples (total-request increase for error rate,
   observation count for a quantile).
 - **Healthy** — measured value at or below threshold, same sample floor.
-- **InsufficientData** — no measurement, fewer than `min_samples`, or a
+- **InsufficientData** — no measurement, fewer than `min_samples`, a
   non-finite threshold (an invalid rule; `value > NaN` is false, so without
-  this guard a NaN threshold would declare every rollout healthy).
+  this guard a NaN threshold would declare every rollout healthy), or a
+  censored quantile that cannot prove a breach (below).
+
+A quantile in the `+Inf` bucket is censored: only the highest finite
+bound is known, as a lower bound on the true quantile. The evaluator
+never treats that bound as an exact measurement — it would declare
+Healthy against any threshold above the bound, however bad the true
+tail. A censored quantile breaches only when the lower bound itself is
+strictly above the threshold (then the true quantile certainly is);
+otherwise it is insufficient-data, never healthy. Size the histogram
+bounds so the analysis threshold sits below the highest finite bound if
+a Healthy verdict must be reachable.
 
 The three-way split is the safety property: the controller never rolls
 back on no data, and never declares a rollout healthy on no data either
