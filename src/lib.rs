@@ -1,7 +1,966 @@
 //! Metrics collection and TSDB for rollout analysis and autoscaling (Phase 2).
+//!
+//! First slice of fleetr-project/fleetr-metrics#1: the sans-IO in-memory
+//! TSDB core and the pure rollout-analysis evaluator described in
+//! `docs/metrics.md`. No sockets, files, threads, or system clock: every
+//! timestamp is supplied by the caller (milliseconds since the Unix epoch),
+//! so behaviour is deterministic and unit-testable. Collection (agent
+//! scrape/push), persistence, and the rollback controller are child Issues
+//! listed in the design doc, not this crate slice.
+//!
+//! Model summary:
+//! - A series is identified by a metric name plus a canonical label set.
+//! - Counter and gauge series store `(timestamp_ms, value)` points.
+//! - Histogram series never store raw observations: `observe` increments
+//!   fixed bucket counters aggregated per time bucket, and quantile queries
+//!   interpolate inside a bucket, so the error is bounded by bucket width.
+//! - Retention, downsampling, and a hard series-cardinality cap keep memory
+//!   bounded; a label explosion is rejected, never an OOM.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Default histogram bucket upper bounds (inclusive), in the observed unit
+/// (seconds for latency). The implicit final bucket is `+Inf`.
+pub const DEFAULT_HISTOGRAM_BOUNDS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// What kind of values a series holds. Fixed when the series is created;
+/// ingesting a different kind under the same key is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Monotonically increasing total; may reset to zero on restart.
+    Counter,
+    /// A value that can go up and down.
+    Gauge,
+    /// Bucketed observations, queried by quantile.
+    Histogram,
+}
+
+/// Identity of a series: metric name plus labels in canonical (sorted,
+/// duplicate-free) order, so the same label set always maps to one series
+/// regardless of the order the producer emitted it in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SeriesKey {
+    name: String,
+    labels: Vec<(String, String)>,
+}
+
+impl SeriesKey {
+    /// Build a key, canonicalising label order. Rejects an empty metric
+    /// name, an empty label name, and duplicate label names.
+    pub fn new(
+        name: impl Into<String>,
+        labels: Vec<(String, String)>,
+    ) -> Result<Self, IngestError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(IngestError::EmptyName);
+        }
+        let mut labels = labels;
+        labels.sort();
+        for pair in labels.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(IngestError::DuplicateLabel(pair[0].0.clone()));
+            }
+        }
+        if labels.iter().any(|(k, _)| k.is_empty()) {
+            return Err(IngestError::EmptyName);
+        }
+        Ok(Self { name, labels })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn labels(&self) -> &[(String, String)] {
+        &self.labels
+    }
+}
+
+/// One counter or gauge sample. Histogram observations go through
+/// [`Store::observe`] instead, so raw values are never retained.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub key: SeriesKey,
+    pub kind: Kind,
+    pub timestamp_ms: i64,
+    pub value: f64,
+}
+
+/// Why a sample or observation was rejected. Rejection never mutates the
+/// store, so a bad producer cannot corrupt existing series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestError {
+    EmptyName,
+    DuplicateLabel(String),
+    TooManyLabels {
+        limit: usize,
+    },
+    NonFiniteValue,
+    NegativeCounter,
+    /// The series already exists with a different kind.
+    KindMismatch {
+        existing: Kind,
+        got: Kind,
+    },
+    /// A new series would exceed the cardinality cap. Existing series
+    /// keep accepting samples; only new label combinations are refused.
+    CardinalityLimit {
+        limit: usize,
+    },
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => write!(f, "metric or label name is empty"),
+            Self::DuplicateLabel(k) => write!(f, "duplicate label name {k:?}"),
+            Self::TooManyLabels { limit } => write!(f, "more than {limit} labels"),
+            Self::NonFiniteValue => write!(f, "value is NaN or infinite"),
+            Self::NegativeCounter => write!(f, "counter value is negative"),
+            Self::KindMismatch { existing, got } => {
+                write!(f, "series kind is {existing:?}, sample is {got:?}")
+            }
+            Self::CardinalityLimit { limit } => {
+                write!(f, "series cardinality cap of {limit} reached")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IngestError {}
+
+/// Bounds that keep the store's memory finite. All durations are
+/// milliseconds; timestamps are caller-supplied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// Points and histogram time buckets older than `now - retention_ms`
+    /// are dropped by [`Store::compact`].
+    pub retention_ms: i64,
+    /// Points older than `now - raw_retention_ms` (but inside retention)
+    /// are downsampled into `downsample_bucket_ms` buckets by compact.
+    pub raw_retention_ms: i64,
+    pub downsample_bucket_ms: i64,
+    /// Hard cap on distinct series (name + label set combinations).
+    pub max_series: usize,
+    /// Hard cap on labels per series.
+    pub max_labels: usize,
+    /// Histogram bucket upper bounds, strictly increasing and finite.
+    pub histogram_bounds: Vec<f64>,
+    /// Width of the time buckets histogram counts are aggregated into.
+    pub histogram_bucket_ms: i64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            retention_ms: 7 * 24 * 60 * 60 * 1000,
+            raw_retention_ms: 6 * 60 * 60 * 1000,
+            downsample_bucket_ms: 5 * 60 * 1000,
+            max_series: 10_000,
+            max_labels: 16,
+            histogram_bounds: DEFAULT_HISTOGRAM_BOUNDS.to_vec(),
+            histogram_bucket_ms: 60 * 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SeriesData {
+    Points {
+        kind: Kind, // Counter or Gauge
+        /// Sorted by timestamp; at most one point per timestamp.
+        points: Vec<(i64, f64)>,
+    },
+    Histogram {
+        /// bucket_start_ms -> counts per bound, plus a final +Inf count.
+        buckets: BTreeMap<i64, Vec<u64>>,
+    },
+}
+
+impl SeriesData {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Points { kind, .. } => *kind,
+            Self::Histogram { .. } => Kind::Histogram,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Points { points, .. } => points.is_empty(),
+            Self::Histogram { buckets } => buckets.is_empty(),
+        }
+    }
+}
+
+/// What one [`Store::compact`] call removed or folded, for observability
+/// and tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CompactReport {
+    pub points_dropped: usize,
+    pub points_downsampled: usize,
+    pub histogram_buckets_dropped: usize,
+    pub series_dropped: usize,
+}
+
+/// The in-memory TSDB core. Sans-IO: callers feed samples in and run
+/// queries; nothing here reads a clock or touches the network or disk.
+#[derive(Debug, Clone)]
+pub struct Store {
+    config: Config,
+    series: BTreeMap<SeriesKey, SeriesData>,
+}
+
+impl Store {
+    /// Panics on a nonsensical config (non-positive durations, empty or
+    /// non-increasing histogram bounds): that is a programming error at
+    /// startup, not data to recover from at ingest time.
+    pub fn new(config: Config) -> Self {
+        assert!(config.retention_ms > 0, "retention_ms must be positive");
+        assert!(
+            config.raw_retention_ms > 0 && config.raw_retention_ms <= config.retention_ms,
+            "raw_retention_ms must be in (0, retention_ms]"
+        );
+        assert!(config.downsample_bucket_ms > 0);
+        assert!(config.histogram_bucket_ms > 0);
+        assert!(config.max_series > 0);
+        assert!(!config.histogram_bounds.is_empty());
+        assert!(
+            config.histogram_bounds.iter().all(|b| b.is_finite())
+                && config.histogram_bounds.windows(2).all(|w| w[0] < w[1]),
+            "histogram bounds must be finite and strictly increasing"
+        );
+        Self {
+            config,
+            series: BTreeMap::new(),
+        }
+    }
+
+    pub fn series_count(&self) -> usize {
+        self.series.len()
+    }
+
+    /// Ingest one counter or gauge sample. Out-of-order samples are
+    /// inserted in timestamp order; a sample whose timestamp already
+    /// exists replaces that point, so redelivery after a partition is
+    /// idempotent instead of double-counting.
+    pub fn ingest(&mut self, sample: Sample) -> Result<(), IngestError> {
+        if sample.kind == Kind::Histogram {
+            return Err(IngestError::KindMismatch {
+                existing: Kind::Histogram,
+                got: sample.kind,
+            });
+        }
+        if !sample.value.is_finite() {
+            return Err(IngestError::NonFiniteValue);
+        }
+        if sample.kind == Kind::Counter && sample.value < 0.0 {
+            return Err(IngestError::NegativeCounter);
+        }
+        self.check_labels(&sample.key)?;
+        let data = self.series_entry(sample.key, sample.kind)?;
+        match data {
+            SeriesData::Points { points, .. } => {
+                match points.binary_search_by_key(&sample.timestamp_ms, |p| p.0) {
+                    Ok(i) => points[i].1 = sample.value,
+                    Err(i) => points.insert(i, (sample.timestamp_ms, sample.value)),
+                }
+                Ok(())
+            }
+            SeriesData::Histogram { .. } => unreachable!("kind checked in series_entry"),
+        }
+    }
+
+    /// Record one histogram observation without retaining the raw value:
+    /// only the count of its value bucket, aggregated into a time bucket,
+    /// is kept. That is what makes p99 answerable at bounded memory.
+    pub fn observe(
+        &mut self,
+        key: SeriesKey,
+        timestamp_ms: i64,
+        value: f64,
+    ) -> Result<(), IngestError> {
+        if !value.is_finite() {
+            return Err(IngestError::NonFiniteValue);
+        }
+        self.check_labels(&key)?;
+        let width = self.config.histogram_bucket_ms;
+        let n_buckets = self.config.histogram_bounds.len() + 1;
+        let idx = self
+            .config
+            .histogram_bounds
+            .iter()
+            .position(|&bound| value <= bound)
+            .unwrap_or(n_buckets - 1);
+        let bucket_start = timestamp_ms.div_euclid(width) * width;
+        let data = self.series_entry(key, Kind::Histogram)?;
+        match data {
+            SeriesData::Histogram { buckets } => {
+                let counts = buckets
+                    .entry(bucket_start)
+                    .or_insert_with(|| vec![0; n_buckets]);
+                counts[idx] += 1;
+                Ok(())
+            }
+            SeriesData::Points { .. } => unreachable!("kind checked in series_entry"),
+        }
+    }
+
+    fn check_labels(&self, key: &SeriesKey) -> Result<(), IngestError> {
+        if key.labels.len() > self.config.max_labels {
+            return Err(IngestError::TooManyLabels {
+                limit: self.config.max_labels,
+            });
+        }
+        Ok(())
+    }
+
+    /// Existing series of the same kind, or a fresh one if the cardinality
+    /// cap allows. The cap is checked only for new series.
+    fn series_entry(&mut self, key: SeriesKey, kind: Kind) -> Result<&mut SeriesData, IngestError> {
+        if let Some(existing) = self.series.get(&key) {
+            if existing.kind() != kind {
+                return Err(IngestError::KindMismatch {
+                    existing: existing.kind(),
+                    got: kind,
+                });
+            }
+        } else if self.series.len() >= self.config.max_series {
+            return Err(IngestError::CardinalityLimit {
+                limit: self.config.max_series,
+            });
+        }
+        Ok(self.series.entry(key).or_insert_with(|| match kind {
+            Kind::Histogram => SeriesData::Histogram {
+                buckets: BTreeMap::new(),
+            },
+            kind => SeriesData::Points {
+                kind,
+                points: Vec::new(),
+            },
+        }))
+    }
+
+    /// Drop data older than retention and downsample data older than the
+    /// raw window, relative to caller-supplied `now_ms`. Series left empty
+    /// are removed, which frees cardinality budget for new label sets.
+    /// Gauges downsample to the bucket mean; counters keep the last point
+    /// of each bucket (at its own timestamp) so rate stays meaningful.
+    pub fn compact(&mut self, now_ms: i64) -> CompactReport {
+        let retention_cutoff = now_ms - self.config.retention_ms;
+        let raw_cutoff = now_ms - self.config.raw_retention_ms;
+        let width = self.config.downsample_bucket_ms;
+        let mut report = CompactReport::default();
+        for data in self.series.values_mut() {
+            match data {
+                SeriesData::Points { kind, points } => {
+                    let before = points.len();
+                    points.retain(|p| p.0 >= retention_cutoff);
+                    report.points_dropped += before - points.len();
+
+                    let split = points.partition_point(|p| p.0 < raw_cutoff);
+                    if split > 1 {
+                        let old: Vec<(i64, f64)> = points.drain(..split).collect();
+                        let mut folded: Vec<(i64, f64)> = Vec::new();
+                        let mut i = 0;
+                        while i < old.len() {
+                            let bucket = old[i].0.div_euclid(width);
+                            let mut j = i;
+                            let mut sum = 0.0;
+                            while j < old.len() && old[j].0.div_euclid(width) == bucket {
+                                sum += old[j].1;
+                                j += 1;
+                            }
+                            let point = match kind {
+                                Kind::Gauge => (bucket * width, sum / (j - i) as f64),
+                                // Counter (Histogram never reaches here):
+                                // last value in the bucket, own timestamp.
+                                _ => old[j - 1],
+                            };
+                            folded.push(point);
+                            i = j;
+                        }
+                        report.points_downsampled += old.len() - folded.len();
+                        folded.extend_from_slice(points);
+                        *points = folded;
+                    }
+                }
+                SeriesData::Histogram { buckets } => {
+                    let before = buckets.len();
+                    // A time bucket is dropped once it ends before the
+                    // retention cutoff, so partially-live buckets survive.
+                    buckets.retain(|start, _| {
+                        start + self.config.histogram_bucket_ms > retention_cutoff
+                    });
+                    report.histogram_buckets_dropped += before - buckets.len();
+                }
+            }
+        }
+        let before = self.series.len();
+        self.series.retain(|_, data| !data.is_empty());
+        report.series_dropped = before - self.series.len();
+        report
+    }
+
+    fn points_in<'a>(
+        &'a self,
+        key: &SeriesKey,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<(Kind, impl Iterator<Item = (i64, f64)> + 'a)> {
+        match self.series.get(key)? {
+            SeriesData::Points { kind, points } => Some((
+                *kind,
+                points
+                    .iter()
+                    .copied()
+                    .filter(move |p| p.0 >= start_ms && p.0 <= end_ms),
+            )),
+            SeriesData::Histogram { .. } => None,
+        }
+    }
+
+    /// Total counter increase over `[start_ms, end_ms]`, correcting for
+    /// resets: when the value drops, the counter is assumed to have
+    /// restarted from zero, so the post-reset value itself is the increase
+    /// since the reset. `None` if the series is missing, not a counter, or
+    /// has fewer than two points in the window (no basis for an increase).
+    pub fn increase(&self, key: &SeriesKey, start_ms: i64, end_ms: i64) -> Option<f64> {
+        let (kind, points) = self.points_in(key, start_ms, end_ms)?;
+        if kind != Kind::Counter {
+            return None;
+        }
+        let points: Vec<(i64, f64)> = points.collect();
+        if points.len() < 2 {
+            return None;
+        }
+        let mut total = 0.0;
+        for pair in points.windows(2) {
+            let (prev, cur) = (pair[0].1, pair[1].1);
+            total += if cur >= prev { cur - prev } else { cur };
+        }
+        Some(total)
+    }
+
+    /// Counter rate per second over the window: [`Store::increase`] divided
+    /// by the span between the first and last point in the window. No
+    /// extrapolation to the window edges (documented in docs/metrics.md);
+    /// `None` under the same conditions as `increase`.
+    pub fn rate(&self, key: &SeriesKey, start_ms: i64, end_ms: i64) -> Option<f64> {
+        let increase = self.increase(key, start_ms, end_ms)?;
+        let (_, points) = self.points_in(key, start_ms, end_ms)?;
+        let points: Vec<(i64, f64)> = points.collect();
+        let span_ms = points.last()?.0 - points.first()?.0;
+        if span_ms <= 0 {
+            return None;
+        }
+        Some(increase / (span_ms as f64 / 1000.0))
+    }
+
+    /// `increase(errors) / increase(total)` over the window. `None` when
+    /// either increase is unknown or the total did not move: a ratio over
+    /// zero requests is undefined, never reported as 0 or 1.
+    pub fn error_ratio(
+        &self,
+        errors: &SeriesKey,
+        total: &SeriesKey,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<f64> {
+        let total_increase = self.increase(total, start_ms, end_ms)?;
+        if total_increase <= 0.0 {
+            return None;
+        }
+        let error_increase = self.increase(errors, start_ms, end_ms)?;
+        Some(error_increase / total_increase)
+    }
+
+    /// Mean of gauge points in the window, or `None` if there are none.
+    pub fn gauge_mean(&self, key: &SeriesKey, start_ms: i64, end_ms: i64) -> Option<f64> {
+        let (kind, points) = self.points_in(key, start_ms, end_ms)?;
+        if kind != Kind::Gauge {
+            return None;
+        }
+        let (sum, n) = points.fold((0.0, 0u64), |(s, n), p| (s + p.1, n + 1));
+        if n == 0 {
+            None
+        } else {
+            Some(sum / n as f64)
+        }
+    }
+
+    /// Summed histogram bucket counts over time buckets intersecting the
+    /// window, plus the total observation count. A time bucket counts in
+    /// full if it intersects `[start_ms, end_ms]`; windows are therefore
+    /// accurate to one histogram time bucket at each edge.
+    fn histogram_counts(
+        &self,
+        key: &SeriesKey,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<(Vec<u64>, u64)> {
+        let buckets = match self.series.get(key)? {
+            SeriesData::Histogram { buckets } => buckets,
+            SeriesData::Points { .. } => return None,
+        };
+        let width = self.config.histogram_bucket_ms;
+        let mut sums = vec![0u64; self.config.histogram_bounds.len() + 1];
+        for (start, counts) in buckets {
+            if *start <= end_ms && start + width > start_ms {
+                for (sum, count) in sums.iter_mut().zip(counts) {
+                    *sum += count;
+                }
+            }
+        }
+        let total = sums.iter().sum();
+        Some((sums, total))
+    }
+
+    /// Number of histogram observations in the window (0 if unknown).
+    pub fn observation_count(&self, key: &SeriesKey, start_ms: i64, end_ms: i64) -> u64 {
+        self.histogram_counts(key, start_ms, end_ms)
+            .map(|(_, total)| total)
+            .unwrap_or(0)
+    }
+
+    /// Quantile `q` in `[0, 1]` of a histogram over the window, by linear
+    /// interpolation inside the bucket containing the `q`-th observation
+    /// (assuming observations spread uniformly within a bucket). The
+    /// result is therefore within one bucket width of the true quantile.
+    /// If the quantile falls in the `+Inf` bucket, the highest finite
+    /// bound is returned as a lower bound. `None` for an empty window,
+    /// a non-histogram series, or `q` outside `[0, 1]`.
+    pub fn quantile(&self, key: &SeriesKey, q: f64, start_ms: i64, end_ms: i64) -> Option<f64> {
+        if !(0.0..=1.0).contains(&q) {
+            return None;
+        }
+        let (counts, total) = self.histogram_counts(key, start_ms, end_ms)?;
+        if total == 0 {
+            return None;
+        }
+        let rank = q * total as f64;
+        let bounds = &self.config.histogram_bounds;
+        let mut cumulative = 0u64;
+        for (i, count) in counts.iter().enumerate() {
+            let before = cumulative;
+            cumulative += count;
+            if (cumulative as f64) >= rank && *count > 0 {
+                if i >= bounds.len() {
+                    // +Inf bucket: only a lower bound is known.
+                    return bounds.last().copied();
+                }
+                let upper = bounds[i];
+                let lower = if i == 0 { 0.0 } else { bounds[i - 1] };
+                let fraction = (rank - before as f64) / *count as f64;
+                return Some(lower + fraction.clamp(0.0, 1.0) * (upper - lower));
+            }
+        }
+        bounds.last().copied()
+    }
+}
+
+/// A rollout-analysis threshold rule, as referenced by a Deployment's
+/// `rollout.analysis` (the API field itself is a child Issue).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalysisRule {
+    /// Breach when the measured value is strictly above this.
+    pub threshold: f64,
+    /// Evaluation window ending at `now`.
+    pub window_ms: i64,
+    /// Minimum samples (requests, observations) before any verdict other
+    /// than insufficient-data is allowed.
+    pub min_samples: u64,
+}
+
+/// The three distinct analysis outcomes. Keeping insufficient-data separate
+/// from healthy is the point: the controller must never roll back — or
+/// declare a rollout good — on no data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict {
+    Healthy { value: f64, samples: u64 },
+    Breach { value: f64, samples: u64 },
+    InsufficientData { samples: u64 },
+}
+
+/// Pure verdict from a measured value and its sample count.
+pub fn evaluate(value: Option<f64>, samples: u64, rule: &AnalysisRule) -> Verdict {
+    match value {
+        Some(value) if samples >= rule.min_samples && value.is_finite() => {
+            if value > rule.threshold {
+                Verdict::Breach { value, samples }
+            } else {
+                Verdict::Healthy { value, samples }
+            }
+        }
+        _ => Verdict::InsufficientData { samples },
+    }
+}
+
+/// Error-rate analysis over the rule's window ending at `now_ms`. The
+/// sample count is the total-request increase, so a window with a handful
+/// of requests cannot breach however bad its ratio looks.
+pub fn evaluate_error_ratio(
+    store: &Store,
+    errors: &SeriesKey,
+    total: &SeriesKey,
+    rule: &AnalysisRule,
+    now_ms: i64,
+) -> Verdict {
+    let start = now_ms - rule.window_ms;
+    let samples = store
+        .increase(total, start, now_ms)
+        .map(|inc| inc.max(0.0) as u64)
+        .unwrap_or(0);
+    let ratio = store.error_ratio(errors, total, start, now_ms);
+    evaluate(ratio, samples, rule)
+}
+
+/// Quantile (e.g. p99 latency) analysis over the rule's window.
+pub fn evaluate_quantile(
+    store: &Store,
+    key: &SeriesKey,
+    q: f64,
+    rule: &AnalysisRule,
+    now_ms: i64,
+) -> Verdict {
+    let start = now_ms - rule.window_ms;
+    let samples = store.observation_count(key, start, now_ms);
+    let value = store.quantile(key, q, start, now_ms);
+    evaluate(value, samples, rule)
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn key(name: &str) -> SeriesKey {
+        SeriesKey::new(name, vec![]).unwrap()
+    }
+
+    fn labeled(name: &str, k: &str, v: &str) -> SeriesKey {
+        SeriesKey::new(name, vec![(k.to_string(), v.to_string())]).unwrap()
+    }
+
+    fn counter(store: &mut Store, key: &SeriesKey, ts: i64, value: f64) {
+        store
+            .ingest(Sample {
+                key: key.clone(),
+                kind: Kind::Counter,
+                timestamp_ms: ts,
+                value,
+            })
+            .unwrap();
+    }
+
+    fn approx(actual: f64, expected: f64, eps: f64) {
+        assert!(
+            (actual - expected).abs() <= eps,
+            "expected {expected} +/- {eps}, got {actual}"
+        );
+    }
+
     #[test]
     fn builds() {}
+
+    #[test]
+    fn labels_are_canonicalised() {
+        let a = SeriesKey::new(
+            "m",
+            vec![
+                ("b".to_string(), "2".to_string()),
+                ("a".to_string(), "1".to_string()),
+            ],
+        )
+        .unwrap();
+        let b = SeriesKey::new(
+            "m",
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert!(SeriesKey::new(
+            "m",
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("a".to_string(), "2".to_string()),
+            ]
+        )
+        .is_err());
+        assert!(SeriesKey::new("", vec![]).is_err());
+    }
+
+    #[test]
+    fn rate_corrects_counter_resets() {
+        let mut store = Store::new(Config::default());
+        let k = key("requests_total");
+        counter(&mut store, &k, 0, 100.0);
+        counter(&mut store, &k, 10_000, 160.0);
+        // Restart: counter resets, then climbs to 30 by t=20s. Increase is
+        // 60 + 30 = 90 over 20s, not (30-100)/20 (negative) and not 60/20
+        // (ignoring the post-reset climb).
+        counter(&mut store, &k, 20_000, 30.0);
+        approx(store.increase(&k, 0, 20_000).unwrap(), 90.0, 1e-9);
+        approx(store.rate(&k, 0, 20_000).unwrap(), 4.5, 1e-9);
+        // A single point is no basis for a rate.
+        assert_eq!(store.rate(&k, 0, 0), None);
+        assert_eq!(store.rate(&key("missing"), 0, 20_000), None);
+    }
+
+    #[test]
+    fn out_of_order_and_redelivery_are_idempotent() {
+        let mut store = Store::new(Config::default());
+        let k = key("c");
+        counter(&mut store, &k, 10_000, 50.0);
+        counter(&mut store, &k, 0, 10.0);
+        counter(&mut store, &k, 10_000, 50.0); // redelivery replaces
+        approx(store.increase(&k, 0, 10_000).unwrap(), 40.0, 1e-9);
+    }
+
+    #[test]
+    fn error_ratio_needs_a_moving_total() {
+        let mut store = Store::new(Config::default());
+        let (errors, total) = (key("errors"), key("total"));
+        counter(&mut store, &errors, 0, 0.0);
+        counter(&mut store, &errors, 10_000, 5.0);
+        counter(&mut store, &total, 0, 0.0);
+        counter(&mut store, &total, 10_000, 100.0);
+        approx(
+            store.error_ratio(&errors, &total, 0, 10_000).unwrap(),
+            0.05,
+            1e-9,
+        );
+        // No requests in this window: undefined, not 0.
+        assert_eq!(store.error_ratio(&errors, &total, 20_000, 30_000), None);
+    }
+
+    #[test]
+    fn quantile_within_one_bucket_width_of_truth() {
+        let mut store = Store::new(Config::default());
+        let k = key("latency_seconds");
+        // Uniform observations 0.001..=1.000 (1000 samples): true p50 is
+        // ~0.500, true p99 is ~0.990. Buckets around them are [0.25,0.5],
+        // [0.5,1.0], so results must land within one bucket width (0.5).
+        for i in 1..=1000 {
+            store.observe(k.clone(), 0, i as f64 / 1000.0).unwrap();
+        }
+        let p50 = store.quantile(&k, 0.50, 0, 0).unwrap();
+        let p99 = store.quantile(&k, 0.99, 0, 0).unwrap();
+        approx(p50, 0.500, 0.5);
+        approx(p99, 0.990, 0.5);
+        assert!(p99 > p50, "p99 {p99} must exceed p50 {p50}");
+        assert_eq!(store.observation_count(&k, 0, 0), 1000);
+        assert_eq!(store.quantile(&k, 0.99, 10_000_000, 20_000_000), None);
+        assert_eq!(store.quantile(&k, 1.5, 0, 0), None);
+    }
+
+    #[test]
+    fn quantile_interpolates_inside_bucket() {
+        // Fine buckets make interpolation checkable exactly: 100 samples
+        // uniform in (0, 1], bounds every 0.1 -> p50 interpolates to ~0.5,
+        // not to a bucket edge (0.4 or 0.6 would fail this bound).
+        let config = Config {
+            histogram_bounds: (1..=10).map(|i| i as f64 / 10.0).collect(),
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("latency");
+        for i in 1..=100 {
+            store.observe(k.clone(), 0, i as f64 / 100.0).unwrap();
+        }
+        approx(store.quantile(&k, 0.50, 0, 0).unwrap(), 0.50, 0.05);
+        approx(store.quantile(&k, 0.99, 0, 0).unwrap(), 0.99, 0.05);
+    }
+
+    #[test]
+    fn retention_drops_old_data_and_frees_cardinality() {
+        let config = Config {
+            retention_ms: 10_000,
+            raw_retention_ms: 10_000,
+            max_series: 1,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let old = labeled("m", "pod", "old");
+        counter(&mut store, &old, 0, 1.0);
+        // Cap is full: a new label set is refused while the old one lives.
+        assert!(matches!(
+            store.ingest(Sample {
+                key: labeled("m", "pod", "new"),
+                kind: Kind::Counter,
+                timestamp_ms: 20_000,
+                value: 1.0,
+            }),
+            Err(IngestError::CardinalityLimit { .. })
+        ));
+        let report = store.compact(20_000);
+        assert_eq!(report.points_dropped, 1);
+        assert_eq!(report.series_dropped, 1);
+        assert_eq!(store.series_count(), 0);
+        // Budget freed: the new series is now accepted.
+        counter(&mut store, &labeled("m", "pod", "new"), 20_000, 1.0);
+        assert_eq!(store.series_count(), 1);
+    }
+
+    #[test]
+    fn cardinality_cap_rejects_new_series_but_not_existing() {
+        let config = Config {
+            max_series: 2,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        counter(&mut store, &labeled("m", "pod", "a"), 0, 1.0);
+        counter(&mut store, &labeled("m", "pod", "b"), 0, 1.0);
+        // Label explosion: each new pod value would be a new series.
+        assert!(matches!(
+            store.ingest(Sample {
+                key: labeled("m", "pod", "c"),
+                kind: Kind::Counter,
+                timestamp_ms: 0,
+                value: 1.0,
+            }),
+            Err(IngestError::CardinalityLimit { limit: 2 })
+        ));
+        // Existing series are unaffected by the cap.
+        counter(&mut store, &labeled("m", "pod", "a"), 1_000, 2.0);
+        assert_eq!(store.series_count(), 2);
+    }
+
+    #[test]
+    fn downsampling_folds_old_points() {
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let gauge = key("load");
+        for (ts, v) in [(0, 1.0), (2_000, 2.0), (4_000, 3.0), (6_000, 4.0)] {
+            store
+                .ingest(Sample {
+                    key: gauge.clone(),
+                    kind: Kind::Gauge,
+                    timestamp_ms: ts,
+                    value: v,
+                })
+                .unwrap();
+        }
+        let report = store.compact(20_000);
+        assert_eq!(report.points_downsampled, 3); // 4 points -> 1 bucket mean
+        approx(store.gauge_mean(&gauge, 0, 10_000).unwrap(), 2.5, 1e-9);
+    }
+
+    #[test]
+    fn rejects_bad_samples_without_mutating() {
+        let mut store = Store::new(Config::default());
+        let k = key("c");
+        counter(&mut store, &k, 0, 10.0);
+        for (kind, value, want) in [
+            (Kind::Counter, f64::NAN, IngestError::NonFiniteValue),
+            (Kind::Counter, -1.0, IngestError::NegativeCounter),
+            (
+                Kind::Gauge,
+                1.0,
+                IngestError::KindMismatch {
+                    existing: Kind::Counter,
+                    got: Kind::Gauge,
+                },
+            ),
+        ] {
+            assert_eq!(
+                store.ingest(Sample {
+                    key: k.clone(),
+                    kind,
+                    timestamp_ms: 1_000,
+                    value,
+                }),
+                Err(want)
+            );
+        }
+        assert!(store.observe(k.clone(), 1_000, 0.1).is_err());
+        counter(&mut store, &k, 10_000, 20.0);
+        approx(store.increase(&k, 0, 10_000).unwrap(), 10.0, 1e-9);
+    }
+
+    #[test]
+    fn analysis_verdicts_breach_healthy_insufficient() {
+        let rule = AnalysisRule {
+            threshold: 0.05,
+            window_ms: 60_000,
+            min_samples: 100,
+        };
+        assert_eq!(
+            evaluate(Some(0.20), 500, &rule),
+            Verdict::Breach {
+                value: 0.20,
+                samples: 500
+            }
+        );
+        assert_eq!(
+            evaluate(Some(0.01), 500, &rule),
+            Verdict::Healthy {
+                value: 0.01,
+                samples: 500
+            }
+        );
+        // Exactly at the threshold is not a breach (strictly above).
+        assert!(matches!(
+            evaluate(Some(0.05), 500, &rule),
+            Verdict::Healthy { .. }
+        ));
+        // A terrible ratio on too few samples must not roll anything back.
+        assert_eq!(
+            evaluate(Some(1.0), 3, &rule),
+            Verdict::InsufficientData { samples: 3 }
+        );
+        assert_eq!(
+            evaluate(None, 0, &rule),
+            Verdict::InsufficientData { samples: 0 }
+        );
+    }
+
+    #[test]
+    fn analysis_over_store_error_ratio_and_p99() {
+        let mut store = Store::new(Config::default());
+        let (errors, total) = (key("errors"), key("total"));
+        counter(&mut store, &errors, 0, 0.0);
+        counter(&mut store, &errors, 60_000, 50.0);
+        counter(&mut store, &total, 0, 0.0);
+        counter(&mut store, &total, 60_000, 500.0);
+        let rule = AnalysisRule {
+            threshold: 0.05,
+            window_ms: 60_000,
+            min_samples: 100,
+        };
+        // 10% errors over 500 requests: breach.
+        assert!(matches!(
+            evaluate_error_ratio(&store, &errors, &total, &rule, 60_000),
+            Verdict::Breach { samples: 500, .. }
+        ));
+        // Same store, window after the data: insufficient, never breach.
+        assert_eq!(
+            evaluate_error_ratio(&store, &errors, &total, &rule, 600_000),
+            Verdict::InsufficientData { samples: 0 }
+        );
+
+        let latency = key("latency_seconds");
+        for _ in 0..200 {
+            store.observe(latency.clone(), 60_000, 2.0).unwrap();
+        }
+        let p99_rule = AnalysisRule {
+            threshold: 1.0,
+            ..rule
+        };
+        assert!(matches!(
+            evaluate_quantile(&store, &latency, 0.99, &p99_rule, 60_000),
+            Verdict::Breach { samples: 200, .. }
+        ));
+    }
 }
