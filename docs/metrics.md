@@ -28,7 +28,8 @@ A sample is `(metric name, labels, timestamp_ms, value)`:
   what makes fake-metric verification exact.
 - **Kinds**: `Counter` (monotonic total, may reset to zero on restart;
   negative values rejected), `Gauge` (up/down value), `Histogram`
-  (observations). A series' kind is fixed at creation; a mismatched
+  (observations; negative observations rejected, since the first bucket
+  interpolates from a 0 lower bound). A series' kind is fixed at creation; a mismatched
   sample is rejected without mutating the store, as are NaN/infinite
   values.
 - **p99 without storing observations**: histogram observations are never
@@ -84,8 +85,10 @@ core can be backed by disk without changing queries:
 - **Retention tiers** (defaults, all configurable): raw points 6h,
   downsampled points 7d total retention. `compact(now)` drops points
   older than retention, folds older-than-raw points into 5-minute
-  buckets (gauge: bucket mean; counter: last point of the bucket at its
-  own timestamp, so rate stays meaningful), drops histogram time
+  buckets (gauge: bucket sum+count, so re-folding a bucket that periodic
+  compaction only partly folded -- or that a late point landed in -- still
+  yields the true mean, never a mean of means; counter: last point of the
+  bucket at its own timestamp, so rate stays meaningful), drops histogram time
   buckets that end before the retention cutoff, and removes series left
   empty.
 - **Cardinality limits**: a hard cap on distinct series (default
@@ -131,7 +134,9 @@ the window ending at `now` returns exactly one of three verdicts:
   `min_samples` samples (total-request increase for error rate,
   observation count for a quantile).
 - **Healthy** — measured value at or below threshold, same sample floor.
-- **InsufficientData** — no measurement, or fewer than `min_samples`.
+- **InsufficientData** — no measurement, fewer than `min_samples`, or a
+  non-finite threshold (an invalid rule; `value > NaN` is false, so without
+  this guard a NaN threshold would declare every rollout healthy).
 
 The three-way split is the safety property: the controller never rolls
 back on no data, and never declares a rollout healthy on no data either

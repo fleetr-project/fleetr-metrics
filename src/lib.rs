@@ -101,6 +101,9 @@ pub enum IngestError {
     },
     NonFiniteValue,
     NegativeCounter,
+    /// Histogram observations are durations/sizes and must be >= 0; the
+    /// first bucket's interpolation lower bound is 0.
+    NegativeObservation,
     /// The series already exists with a different kind.
     KindMismatch {
         existing: Kind,
@@ -121,6 +124,7 @@ impl fmt::Display for IngestError {
             Self::TooManyLabels { limit } => write!(f, "more than {limit} labels"),
             Self::NonFiniteValue => write!(f, "value is NaN or infinite"),
             Self::NegativeCounter => write!(f, "counter value is negative"),
+            Self::NegativeObservation => write!(f, "histogram observation is negative"),
             Self::KindMismatch { existing, got } => {
                 write!(f, "series kind is {existing:?}, sample is {got:?}")
             }
@@ -168,12 +172,26 @@ impl Default for Config {
     }
 }
 
+/// One stored counter/gauge point. Raw points have `weight == 1` and
+/// `value` is the sample. A downsampled gauge bucket keeps `value` as the
+/// *sum* of its samples and `weight` as their count, so re-folding it
+/// together with later raw points (periodic compaction sweeping across a
+/// bucket, or a late out-of-order point landing in a folded bucket) still
+/// yields the true mean instead of an unweighted mean of means. Counter
+/// points always have weight 1 and `value` is the counter reading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Point {
+    timestamp_ms: i64,
+    value: f64,
+    weight: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum SeriesData {
     Points {
         kind: Kind, // Counter or Gauge
         /// Sorted by timestamp; at most one point per timestamp.
-        points: Vec<(i64, f64)>,
+        points: Vec<Point>,
     },
     Histogram {
         /// bucket_start_ms -> counts per bound, plus a final +Inf count.
@@ -234,6 +252,11 @@ impl Store {
                 && config.histogram_bounds.windows(2).all(|w| w[0] < w[1]),
             "histogram bounds must be finite and strictly increasing"
         );
+        assert!(
+            config.histogram_bounds[0] > 0.0,
+            "first histogram bound must be positive: observations are >= 0 \
+             and the first bucket interpolates from 0"
+        );
         Self {
             config,
             series: BTreeMap::new(),
@@ -265,9 +288,25 @@ impl Store {
         let data = self.series_entry(sample.key, sample.kind)?;
         match data {
             SeriesData::Points { points, .. } => {
-                match points.binary_search_by_key(&sample.timestamp_ms, |p| p.0) {
-                    Ok(i) => points[i].1 = sample.value,
-                    Err(i) => points.insert(i, (sample.timestamp_ms, sample.value)),
+                match points.binary_search_by_key(&sample.timestamp_ms, |p| p.timestamp_ms) {
+                    // Redelivery of a raw point replaces it (idempotent).
+                    // A point landing exactly on a folded gauge bucket
+                    // (weight > 1) cannot be a redelivery of one retained
+                    // sample -- the originals are gone -- so it is folded
+                    // into the bucket aggregate as one more sample.
+                    Ok(i) if points[i].weight > 1 => {
+                        points[i].value += sample.value;
+                        points[i].weight += 1;
+                    }
+                    Ok(i) => points[i].value = sample.value,
+                    Err(i) => points.insert(
+                        i,
+                        Point {
+                            timestamp_ms: sample.timestamp_ms,
+                            value: sample.value,
+                            weight: 1,
+                        },
+                    ),
                 }
                 Ok(())
             }
@@ -286,6 +325,9 @@ impl Store {
     ) -> Result<(), IngestError> {
         if !value.is_finite() {
             return Err(IngestError::NonFiniteValue);
+        }
+        if value < 0.0 {
+            return Err(IngestError::NegativeObservation);
         }
         self.check_labels(&key)?;
         let width = self.config.histogram_bucket_ms;
@@ -359,24 +401,34 @@ impl Store {
             match data {
                 SeriesData::Points { kind, points } => {
                     let before = points.len();
-                    points.retain(|p| p.0 >= retention_cutoff);
+                    points.retain(|p| p.timestamp_ms >= retention_cutoff);
                     report.points_dropped += before - points.len();
 
-                    let split = points.partition_point(|p| p.0 < raw_cutoff);
+                    let split = points.partition_point(|p| p.timestamp_ms < raw_cutoff);
                     if split > 1 {
-                        let old: Vec<(i64, f64)> = points.drain(..split).collect();
-                        let mut folded: Vec<(i64, f64)> = Vec::new();
+                        let old: Vec<Point> = points.drain(..split).collect();
+                        let mut folded: Vec<Point> = Vec::new();
                         let mut i = 0;
                         while i < old.len() {
-                            let bucket = old[i].0.div_euclid(width);
+                            let bucket = old[i].timestamp_ms.div_euclid(width);
                             let mut j = i;
                             let mut sum = 0.0;
-                            while j < old.len() && old[j].0.div_euclid(width) == bucket {
-                                sum += old[j].1;
+                            let mut weight = 0u64;
+                            while j < old.len() && old[j].timestamp_ms.div_euclid(width) == bucket {
+                                sum += old[j].value;
+                                weight += old[j].weight;
                                 j += 1;
                             }
                             let point = match kind {
-                                Kind::Gauge => (bucket * width, sum / (j - i) as f64),
+                                // Keep sum+count, not the mean: a later
+                                // compaction may re-fold this bucket with
+                                // raw points that were still inside the
+                                // raw window this time.
+                                Kind::Gauge => Point {
+                                    timestamp_ms: bucket * width,
+                                    value: sum,
+                                    weight,
+                                },
                                 // Counter (Histogram never reaches here):
                                 // last value in the bucket, own timestamp.
                                 _ => old[j - 1],
@@ -411,14 +463,14 @@ impl Store {
         key: &SeriesKey,
         start_ms: i64,
         end_ms: i64,
-    ) -> Option<(Kind, impl Iterator<Item = (i64, f64)> + 'a)> {
+    ) -> Option<(Kind, impl Iterator<Item = Point> + 'a)> {
         match self.series.get(key)? {
             SeriesData::Points { kind, points } => Some((
                 *kind,
                 points
                     .iter()
                     .copied()
-                    .filter(move |p| p.0 >= start_ms && p.0 <= end_ms),
+                    .filter(move |p| p.timestamp_ms >= start_ms && p.timestamp_ms <= end_ms),
             )),
             SeriesData::Histogram { .. } => None,
         }
@@ -434,13 +486,13 @@ impl Store {
         if kind != Kind::Counter {
             return None;
         }
-        let points: Vec<(i64, f64)> = points.collect();
+        let points: Vec<Point> = points.collect();
         if points.len() < 2 {
             return None;
         }
         let mut total = 0.0;
         for pair in points.windows(2) {
-            let (prev, cur) = (pair[0].1, pair[1].1);
+            let (prev, cur) = (pair[0].value, pair[1].value);
             total += if cur >= prev { cur - prev } else { cur };
         }
         Some(total)
@@ -453,8 +505,8 @@ impl Store {
     pub fn rate(&self, key: &SeriesKey, start_ms: i64, end_ms: i64) -> Option<f64> {
         let increase = self.increase(key, start_ms, end_ms)?;
         let (_, points) = self.points_in(key, start_ms, end_ms)?;
-        let points: Vec<(i64, f64)> = points.collect();
-        let span_ms = points.last()?.0 - points.first()?.0;
+        let points: Vec<Point> = points.collect();
+        let span_ms = points.last()?.timestamp_ms - points.first()?.timestamp_ms;
         if span_ms <= 0 {
             return None;
         }
@@ -485,7 +537,9 @@ impl Store {
         if kind != Kind::Gauge {
             return None;
         }
-        let (sum, n) = points.fold((0.0, 0u64), |(s, n), p| (s + p.1, n + 1));
+        // Folded gauge buckets store sum+weight, raw points value+1, so
+        // this is the mean over original samples, not over stored points.
+        let (sum, n) = points.fold((0.0, 0u64), |(s, n), p| (s + p.value, n + p.weight));
         if n == 0 {
             None
         } else {
@@ -586,10 +640,16 @@ pub enum Verdict {
     InsufficientData { samples: u64 },
 }
 
-/// Pure verdict from a measured value and its sample count.
+/// Pure verdict from a measured value and its sample count. A non-finite
+/// threshold is an invalid rule, not a verdict: `value > NaN` is false, so
+/// without the guard a NaN threshold would declare every rollout healthy
+/// (and -inf would breach everything). It yields insufficient-data, which
+/// neither rolls back nor declares the rollout good.
 pub fn evaluate(value: Option<f64>, samples: u64, rule: &AnalysisRule) -> Verdict {
     match value {
-        Some(value) if samples >= rule.min_samples && value.is_finite() => {
+        Some(value)
+            if samples >= rule.min_samples && value.is_finite() && rule.threshold.is_finite() =>
+        {
             if value > rule.threshold {
                 Verdict::Breach { value, samples }
             } else {
@@ -924,6 +984,111 @@ mod tests {
             evaluate(None, 0, &rule),
             Verdict::InsufficientData { samples: 0 }
         );
+    }
+
+    fn gauge(store: &mut Store, key: &SeriesKey, ts: i64, value: f64) {
+        store
+            .ingest(Sample {
+                key: key.clone(),
+                kind: Kind::Gauge,
+                timestamp_ms: ts,
+                value,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gauge_downsampling_survives_repeated_compaction_straddling_a_bucket() {
+        // Regression (review of PR #2): periodic compaction sweeps the raw
+        // cutoff across a bucket, so the first compaction folds only part
+        // of it. The folded bucket must keep sum+count; folding its mean
+        // together with the remaining raw point as equal-weight samples
+        // gave 45.0 instead of the true mean 30.0.
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("load");
+        gauge(&mut store, &k, 0, 0.0);
+        gauge(&mut store, &k, 2_000, 0.0);
+        gauge(&mut store, &k, 8_000, 90.0);
+        store.compact(15_000); // folds (0, 0) and (2_000, 0); 8_000 still raw
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+        store.compact(20_000); // re-folds the bucket together with 90.0
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+        // A third compaction over the fully folded bucket changes nothing.
+        store.compact(30_000);
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+    }
+
+    #[test]
+    fn gauge_late_point_into_folded_bucket_keeps_true_mean() {
+        // A late out-of-order point landing in an already-folded bucket
+        // (accepted per docs/metrics.md) must join the aggregate with its
+        // own weight, both before and after the next compaction.
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("load");
+        gauge(&mut store, &k, 0, 0.0);
+        gauge(&mut store, &k, 2_000, 0.0);
+        store.compact(20_000); // bucket [0, 10_000) folded: sum 0, count 2
+        gauge(&mut store, &k, 8_000, 90.0); // late point, same bucket
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+        store.compact(30_000); // re-fold aggregate + late point
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+        // A late point exactly on the folded bucket's timestamp joins the
+        // aggregate too instead of replacing it: (0 + 90 + 30) / 4 = 30.
+        gauge(&mut store, &k, 0, 30.0);
+        approx(store.gauge_mean(&k, 0, 10_000).unwrap(), 30.0, 1e-9);
+    }
+
+    #[test]
+    fn negative_histogram_observation_is_rejected_without_mutating() {
+        let mut store = Store::new(Config::default());
+        let k = key("latency_seconds");
+        assert_eq!(
+            store.observe(k.clone(), 0, -5.0),
+            Err(IngestError::NegativeObservation)
+        );
+        // No series was created and nothing is queryable.
+        assert_eq!(store.series_count(), 0);
+        assert_eq!(store.observation_count(&k, 0, 0), 0);
+        assert_eq!(store.quantile(&k, 0.99, 0, 0), None);
+        // On an existing series the rejection leaves counts untouched, and
+        // zero remains a valid observation.
+        store.observe(k.clone(), 0, 0.0).unwrap();
+        assert_eq!(
+            store.observe(k.clone(), 0, -0.001),
+            Err(IngestError::NegativeObservation)
+        );
+        assert_eq!(store.observation_count(&k, 0, 0), 1);
+    }
+
+    #[test]
+    fn non_finite_threshold_is_insufficient_data_never_a_verdict() {
+        // Regression (review of PR #2): `value > NaN` is false, so a NaN
+        // threshold used to declare Healthy; -inf would breach everything
+        // and +inf would pass everything. An invalid rule must do neither.
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rule = AnalysisRule {
+                threshold,
+                window_ms: 60_000,
+                min_samples: 100,
+            };
+            assert_eq!(
+                evaluate(Some(0.9), 1_000, &rule),
+                Verdict::InsufficientData { samples: 1_000 },
+                "threshold {threshold} must not produce a verdict"
+            );
+        }
     }
 
     #[test]
