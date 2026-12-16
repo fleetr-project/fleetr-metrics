@@ -99,10 +99,42 @@ core can be backed by disk without changing queries:
   10,000) and on labels per series (default 16). A new label combination
   beyond the cap is rejected with `CardinalityLimit`; existing series
   keep ingesting, so a label explosion degrades the exploding producer,
-  not the store, and cannot OOM it. Empty-series removal in compaction
-  frees budget, so churned Pods do not permanently consume the cap.
+  not the store. Empty-series removal in compaction frees budget, so
+  churned Pods do not permanently consume the cap.
+- **Per-series entry limits**: a hard cap on stored points in one
+  counter/gauge series (`max_points_per_series`, default 10,000) and on
+  stored time buckets in one histogram series
+  (`max_histogram_time_buckets_per_series`, default 20,000). These bound
+  the other explosion axis: one existing series receiving samples at
+  unboundedly many distinct timestamps (or histogram observations in
+  unboundedly many distinct time buckets), including far-future
+  timestamps that retention compaction cannot drop. Only growth is
+  capped, mirroring the cardinality cap: at the cap, a sample at a new
+  distinct timestamp is rejected with `PointLimit` and an observation
+  in a new time bucket with `HistogramTimeBucketLimit`, in both cases
+  without mutating the store, while a sample at an already-stored
+  timestamp (redelivery replaces the point; a late point joins a folded
+  gauge bucket) and an observation in an already-stored time bucket
+  still succeed, and other series are unaffected. Compaction dropping
+  or folding old entries frees space. The one difference from the
+  cardinality cap: a producer that fills its own series' cap with
+  far-future timestamps wedges that series for *new* timestamps until
+  those entries age into retention, because nothing may evict them
+  silently; the damage stays confined to that producer's series. The
+  defaults leave headroom over the steady state implied by the
+  retention tiers (under 3,500 points at the nominal 15s interval;
+  10,080 histogram time buckets for 7d of 60s buckets), so normal
+  ingest and delayed compaction do not hit them.
+- **Exact bound**: together the caps bound stored entries exactly — at
+  most `max_series * max_points_per_series` counter/gauge points and at
+  most `max_series * max_histogram_time_buckets_per_series` histogram
+  time buckets, each bucket holding `histogram_bounds.len() + 1` counts.
+  Sizing that product to the machine's memory is the operator's job;
+  the caps guarantee the bound, not a particular byte total.
   Rejections must be counted and surfaced (child Issue) — a silent cap
-  would hide exactly the misbehaving producer it protects against.
+  would hide exactly the misbehaving producer it protects against. Until
+  that child lands, every rejection is surfaced to the caller as the
+  `IngestError` above, consistently across all cap kinds.
 
 ## Query surface
 
@@ -176,8 +208,9 @@ the planner to file in their repos; none are implemented here.
    Scope: on-disk segment format above, crash-safe append, reload into
    the same `Store`, compaction rewriting. Depends on: this Issue.
 2. **Count and surface ingest rejections** — fleetr-metrics. Scope:
-   rejection counters by reason (cardinality, kind, non-finite) exposed
-   as series, so cap hits are visible. Depends on: this Issue.
+   rejection counters by reason (cardinality, per-series point and
+   histogram time-bucket caps, kind, non-finite) exposed as series, so
+   cap hits are visible. Depends on: this Issue.
 3. **Agent metrics collection and push** — fleetr-agent (companion in
    fleetr for wiring). Scope: per-Pod CPU/memory/restart counters and
    gauges, 15s batched push, producer-side buffering across partitions.

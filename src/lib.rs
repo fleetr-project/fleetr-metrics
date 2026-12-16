@@ -14,8 +14,10 @@
 //! - Histogram series never store raw observations: `observe` increments
 //!   fixed bucket counters aggregated per time bucket, and quantile queries
 //!   interpolate inside a bucket, so the error is bounded by bucket width.
-//! - Retention, downsampling, and a hard series-cardinality cap keep memory
-//!   bounded; a label explosion is rejected, never an OOM.
+//! - Retention, downsampling, a hard series-cardinality cap, and hard
+//!   per-series caps on stored points and histogram time buckets keep the
+//!   number of stored entries bounded (see `Config`); a label or timestamp
+//!   explosion is rejected instead of growing a series without bound.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -114,6 +116,20 @@ pub enum IngestError {
     CardinalityLimit {
         limit: usize,
     },
+    /// A sample at a new distinct timestamp would exceed the per-series
+    /// point cap. Samples at already-stored timestamps (redelivery, or
+    /// joining a folded gauge bucket) still succeed, and other series are
+    /// unaffected; compaction dropping or folding old points frees space.
+    PointLimit {
+        limit: usize,
+    },
+    /// An observation in a new time bucket would exceed the per-series
+    /// histogram time-bucket cap. Observations in already-stored time
+    /// buckets still succeed, and other series are unaffected; compaction
+    /// dropping old time buckets frees space.
+    HistogramTimeBucketLimit {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for IngestError {
@@ -130,6 +146,12 @@ impl fmt::Display for IngestError {
             }
             Self::CardinalityLimit { limit } => {
                 write!(f, "series cardinality cap of {limit} reached")
+            }
+            Self::PointLimit { limit } => {
+                write!(f, "per-series point cap of {limit} reached")
+            }
+            Self::HistogramTimeBucketLimit { limit } => {
+                write!(f, "per-series histogram time-bucket cap of {limit} reached")
             }
         }
     }
@@ -152,6 +174,33 @@ pub struct Config {
     pub max_series: usize,
     /// Hard cap on labels per series.
     pub max_labels: usize,
+    /// Hard cap on stored points in one counter/gauge series. This is
+    /// what bounds a single series against a producer sending samples at
+    /// unboundedly many distinct timestamps (including far-future ones
+    /// retention compaction cannot drop): once the cap is reached, a
+    /// sample at a new timestamp is rejected with
+    /// [`IngestError::PointLimit`], while a sample at an already-stored
+    /// timestamp still replaces/joins that point. The default leaves
+    /// headroom over the steady state implied by the other defaults
+    /// (6h raw at the nominal 15s interval plus 7d of 5-minute
+    /// downsampled buckets is under 3,500 points).
+    pub max_points_per_series: usize,
+    /// Hard cap on stored time buckets in one histogram series, the
+    /// histogram counterpart of `max_points_per_series`: an observation
+    /// in a new time bucket beyond the cap is rejected with
+    /// [`IngestError::HistogramTimeBucketLimit`], while observations in
+    /// already-stored time buckets still count. The default is about
+    /// twice the steady state implied by the other defaults (7d of
+    /// 60-second buckets is 10,080), leaving room for delayed compaction.
+    ///
+    /// Together with `max_series` these caps bound the store's stored
+    /// entries exactly: at most `max_series * max_points_per_series`
+    /// counter/gauge points and at most
+    /// `max_series * max_histogram_time_buckets_per_series` histogram
+    /// time buckets (each holding `histogram_bounds.len() + 1` counts).
+    /// Sizing that product to the machine's memory is the operator's
+    /// job; the caps guarantee the bound, not a particular byte total.
+    pub max_histogram_time_buckets_per_series: usize,
     /// Histogram bucket upper bounds, strictly increasing and finite.
     pub histogram_bounds: Vec<f64>,
     /// Width of the time buckets histogram counts are aggregated into.
@@ -166,6 +215,8 @@ impl Default for Config {
             downsample_bucket_ms: 5 * 60 * 1000,
             max_series: 10_000,
             max_labels: 16,
+            max_points_per_series: 10_000,
+            max_histogram_time_buckets_per_series: 20_000,
             histogram_bounds: DEFAULT_HISTOGRAM_BOUNDS.to_vec(),
             histogram_bucket_ms: 60 * 1000,
         }
@@ -253,6 +304,8 @@ impl Store {
         assert!(config.downsample_bucket_ms > 0);
         assert!(config.histogram_bucket_ms > 0);
         assert!(config.max_series > 0);
+        assert!(config.max_points_per_series > 0);
+        assert!(config.max_histogram_time_buckets_per_series > 0);
         assert!(!config.histogram_bounds.is_empty());
         assert!(
             config.histogram_bounds.iter().all(|b| b.is_finite())
@@ -292,6 +345,7 @@ impl Store {
             return Err(IngestError::NegativeCounter);
         }
         self.check_labels(&sample.key)?;
+        let limit = self.config.max_points_per_series;
         let data = self.series_entry(sample.key, sample.kind)?;
         match data {
             SeriesData::Points { points, .. } => {
@@ -312,6 +366,13 @@ impl Store {
                         points[i].weight += 1;
                     }
                     Ok(i) => points[i].value = sample.value,
+                    // Only growth is capped: a new distinct timestamp
+                    // beyond the cap is rejected without mutating, so
+                    // distinct-timestamp (including far-future) samples
+                    // cannot grow one series without bound.
+                    Err(_) if points.len() >= limit => {
+                        return Err(IngestError::PointLimit { limit });
+                    }
                     Err(i) => points.insert(
                         i,
                         Point {
@@ -352,10 +413,19 @@ impl Store {
             .iter()
             .position(|&bound| value <= bound)
             .unwrap_or(n_buckets - 1);
-        let bucket_start = timestamp_ms.div_euclid(width) * width;
+        // Saturating: a timestamp near i64::MIN would otherwise make
+        // the bucket start underflow; such extreme timestamps share the
+        // saturated first bucket instead of panicking.
+        let bucket_start = timestamp_ms.div_euclid(width).saturating_mul(width);
+        let limit = self.config.max_histogram_time_buckets_per_series;
         let data = self.series_entry(key, Kind::Histogram)?;
         match data {
             SeriesData::Histogram { buckets } => {
+                // Only growth is capped, as for points: a new time
+                // bucket beyond the cap is rejected without mutating.
+                if !buckets.contains_key(&bucket_start) && buckets.len() >= limit {
+                    return Err(IngestError::HistogramTimeBucketLimit { limit });
+                }
                 let counts = buckets
                     .entry(bucket_start)
                     .or_insert_with(|| vec![0; n_buckets]);
@@ -407,8 +477,10 @@ impl Store {
     /// Gauges downsample to the bucket mean; counters keep the last point
     /// of each bucket (at its own timestamp) so rate stays meaningful.
     pub fn compact(&mut self, now_ms: i64) -> CompactReport {
-        let retention_cutoff = now_ms - self.config.retention_ms;
-        let raw_cutoff = now_ms - self.config.raw_retention_ms;
+        // Saturating: extreme caller-supplied `now_ms` values (or stored
+        // far-future/far-past timestamps) must not overflow.
+        let retention_cutoff = now_ms.saturating_sub(self.config.retention_ms);
+        let raw_cutoff = now_ms.saturating_sub(self.config.raw_retention_ms);
         let width = self.config.downsample_bucket_ms;
         let mut report = CompactReport::default();
         for data in self.series.values_mut() {
@@ -461,7 +533,7 @@ impl Store {
                     // A time bucket is dropped once it ends before the
                     // retention cutoff, so partially-live buckets survive.
                     buckets.retain(|start, _| {
-                        start + self.config.histogram_bucket_ms > retention_cutoff
+                        start.saturating_add(self.config.histogram_bucket_ms) > retention_cutoff
                     });
                     report.histogram_buckets_dropped += before - buckets.len();
                 }
@@ -579,7 +651,7 @@ impl Store {
         let width = self.config.histogram_bucket_ms;
         let mut sums = vec![0u64; self.config.histogram_bounds.len() + 1];
         for (start, counts) in buckets {
-            if *start <= end_ms && start + width > start_ms {
+            if *start <= end_ms && start.saturating_add(width) > start_ms {
                 for (sum, count) in sums.iter_mut().zip(counts) {
                     *sum += count;
                 }
@@ -1275,5 +1347,138 @@ mod tests {
             evaluate_quantile(&store, &fast, 0.99, &rule(1.0), 0),
             Verdict::Healthy { samples: 200, .. }
         ));
+    }
+
+    #[test]
+    fn point_cap_bounds_distinct_timestamps_but_not_existing_points() {
+        // Regression (fleetr-metrics#3): the cardinality cap bounded
+        // distinct label sets, but one existing series accepted points at
+        // arbitrarily many distinct timestamps, including far-future ones
+        // retention compaction cannot drop.
+        let config = Config {
+            retention_ms: 10_000,
+            raw_retention_ms: 10_000,
+            max_points_per_series: 3,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("c");
+        counter(&mut store, &k, 0, 10.0);
+        counter(&mut store, &k, 1_000, 20.0);
+        counter(&mut store, &k, 2_000, 30.0);
+        // At the cap, every new distinct timestamp is refused without
+        // mutating, near or far-future alike.
+        for ts in [3_000, i64::MAX] {
+            assert_eq!(
+                store.ingest(Sample {
+                    key: k.clone(),
+                    kind: Kind::Counter,
+                    timestamp_ms: ts,
+                    value: 40.0,
+                }),
+                Err(IngestError::PointLimit { limit: 3 })
+            );
+        }
+        approx(store.increase(&k, 0, 2_000).unwrap(), 20.0, 1e-9);
+        // Already-stored timestamps keep working at the cap (redelivery
+        // replaces), and other series are unaffected.
+        counter(&mut store, &k, 2_000, 35.0);
+        approx(store.increase(&k, 0, 2_000).unwrap(), 25.0, 1e-9);
+        counter(&mut store, &key("other"), 3_000, 1.0);
+        // Compaction dropping the old points frees space again.
+        store.compact(20_000);
+        counter(&mut store, &k, 20_000, 100.0);
+        assert_eq!(store.increase(&k, 0, 20_000), None); // one point only
+    }
+
+    #[test]
+    fn point_cap_does_not_block_joining_a_folded_gauge_bucket() {
+        // Growth is capped, joining an existing folded bucket is not: it
+        // stores no new point.
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            max_points_per_series: 2,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("load");
+        gauge(&mut store, &k, 0, 0.0);
+        gauge(&mut store, &k, 2_000, 0.0);
+        store.compact(20_000); // folds to one aggregate point at t=0
+        gauge(&mut store, &k, 20_000, 60.0); // second point: at the cap
+                                             // A late point on the folded bucket's timestamp joins it.
+        gauge(&mut store, &k, 0, 90.0);
+        approx(store.gauge_mean(&k, 0, 0).unwrap(), 30.0, 1e-9);
+        // But a new distinct timestamp is still refused.
+        assert_eq!(
+            store.ingest(Sample {
+                key: k.clone(),
+                kind: Kind::Gauge,
+                timestamp_ms: 30_000,
+                value: 1.0,
+            }),
+            Err(IngestError::PointLimit { limit: 2 })
+        );
+    }
+
+    #[test]
+    fn histogram_time_bucket_cap_bounds_distinct_buckets_but_not_existing() {
+        // Histogram counterpart of the point cap: observations in
+        // arbitrarily many distinct time buckets must not grow one
+        // series without bound.
+        let config = Config {
+            retention_ms: 120_000,
+            raw_retention_ms: 120_000,
+            max_histogram_time_buckets_per_series: 2,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let k = key("latency_seconds");
+        store.observe(k.clone(), 0, 0.1).unwrap();
+        store.observe(k.clone(), 60_000, 0.1).unwrap();
+        // At the cap, new time buckets are refused without mutating,
+        // including a far-future bucket retention cannot drop.
+        for ts in [120_000, i64::MAX] {
+            assert_eq!(
+                store.observe(k.clone(), ts, 0.1),
+                Err(IngestError::HistogramTimeBucketLimit { limit: 2 })
+            );
+        }
+        assert_eq!(store.observation_count(&k, 0, 120_000), 2);
+        // Observations in already-stored time buckets keep counting at
+        // the cap, and other series are unaffected.
+        store.observe(k.clone(), 1_000, 0.1).unwrap();
+        assert_eq!(store.observation_count(&k, 0, 120_000), 3);
+        store.observe(key("other_seconds"), 120_000, 0.1).unwrap();
+        // Compaction dropping the old time buckets frees space again.
+        store.compact(240_000);
+        assert_eq!(store.observation_count(&k, 0, 120_000), 0);
+        store.observe(k.clone(), 240_000, 0.1).unwrap();
+        assert_eq!(store.observation_count(&k, 240_000, 240_000), 1);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        // Caller-supplied timestamps at the i64 extremes must be stored
+        // or rejected, never panic on bucket/cutoff arithmetic.
+        let mut store = Store::new(Config::default());
+        let gauge_key = key("load");
+        gauge(&mut store, &gauge_key, i64::MIN, 1.0);
+        gauge(&mut store, &gauge_key, i64::MAX, 2.0);
+        let latency = key("latency_seconds");
+        store.observe(latency.clone(), i64::MIN, 0.1).unwrap();
+        store.observe(latency.clone(), i64::MAX, 0.1).unwrap();
+        assert_eq!(store.observation_count(&latency, i64::MIN, i64::MAX), 2);
+        store.compact(i64::MIN);
+        store.compact(i64::MAX);
+        // The far-future point survives compaction at i64::MAX (retention
+        // cannot drop it; the per-series cap is what bounds such data).
+        approx(
+            store.gauge_mean(&gauge_key, i64::MAX, i64::MAX).unwrap(),
+            2.0,
+            1e-9,
+        );
     }
 }
