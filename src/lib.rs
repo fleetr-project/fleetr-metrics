@@ -358,32 +358,57 @@ pub struct Store {
     rejections: RejectionCounters,
 }
 
+/// The config rules [`Store::new`] enforces by panicking, shared with
+/// [`Store::restore`], which reports them as an error instead: a store
+/// must never exist under a config that later operations divide by or
+/// index into (e.g. `histogram_bucket_ms: 0` panics in `observe`).
+fn validate_config(config: &Config) -> Result<(), &'static str> {
+    if config.retention_ms <= 0 {
+        return Err("retention_ms must be positive");
+    }
+    if config.raw_retention_ms <= 0 || config.raw_retention_ms > config.retention_ms {
+        return Err("raw_retention_ms must be in (0, retention_ms]");
+    }
+    if config.downsample_bucket_ms <= 0 {
+        return Err("downsample_bucket_ms must be positive");
+    }
+    if config.histogram_bucket_ms <= 0 {
+        return Err("histogram_bucket_ms must be positive");
+    }
+    if config.max_series == 0 {
+        return Err("max_series must be positive");
+    }
+    if config.max_points_per_series == 0 {
+        return Err("max_points_per_series must be positive");
+    }
+    if config.max_histogram_time_buckets_per_series == 0 {
+        return Err("max_histogram_time_buckets_per_series must be positive");
+    }
+    if config.histogram_bounds.is_empty() {
+        return Err("histogram bounds must not be empty");
+    }
+    if !config.histogram_bounds.iter().all(|b| b.is_finite())
+        || !config.histogram_bounds.windows(2).all(|w| w[0] < w[1])
+    {
+        return Err("histogram bounds must be finite and strictly increasing");
+    }
+    if config.histogram_bounds[0] <= 0.0 {
+        return Err(
+            "first histogram bound must be positive: observations are >= 0 \
+             and the first bucket interpolates from 0",
+        );
+    }
+    Ok(())
+}
+
 impl Store {
     /// Panics on a nonsensical config (non-positive durations, empty or
     /// non-increasing histogram bounds): that is a programming error at
     /// startup, not data to recover from at ingest time.
     pub fn new(config: Config) -> Self {
-        assert!(config.retention_ms > 0, "retention_ms must be positive");
-        assert!(
-            config.raw_retention_ms > 0 && config.raw_retention_ms <= config.retention_ms,
-            "raw_retention_ms must be in (0, retention_ms]"
-        );
-        assert!(config.downsample_bucket_ms > 0);
-        assert!(config.histogram_bucket_ms > 0);
-        assert!(config.max_series > 0);
-        assert!(config.max_points_per_series > 0);
-        assert!(config.max_histogram_time_buckets_per_series > 0);
-        assert!(!config.histogram_bounds.is_empty());
-        assert!(
-            config.histogram_bounds.iter().all(|b| b.is_finite())
-                && config.histogram_bounds.windows(2).all(|w| w[0] < w[1]),
-            "histogram bounds must be finite and strictly increasing"
-        );
-        assert!(
-            config.histogram_bounds[0] > 0.0,
-            "first histogram bound must be positive: observations are >= 0 \
-             and the first bucket interpolates from 0"
-        );
+        if let Err(message) = validate_config(&config) {
+            panic!("{message}");
+        }
         Self {
             config,
             series: BTreeMap::new(),
@@ -469,7 +494,7 @@ impl Store {
                     // start joins the aggregate instead of replacing.
                     Ok(i) if points[i].folded => {
                         points[i].value += sample.value;
-                        points[i].weight += 1;
+                        points[i].weight = points[i].weight.saturating_add(1);
                     }
                     Ok(i) => points[i].value = sample.value,
                     // Only growth is capped: a new distinct timestamp
@@ -548,7 +573,7 @@ impl Store {
                 let counts = buckets
                     .entry(bucket_start)
                     .or_insert_with(|| vec![0; n_buckets]);
-                counts[idx] += 1;
+                counts[idx] = counts[idx].saturating_add(1);
                 Ok(())
             }
             SeriesData::Points { .. } => unreachable!("kind checked in series_entry"),
@@ -621,7 +646,7 @@ impl Store {
                             let mut weight = 0u64;
                             while j < old.len() && old[j].timestamp_ms.div_euclid(width) == bucket {
                                 sum += old[j].value;
-                                weight += old[j].weight;
+                                weight = weight.saturating_add(old[j].weight);
                                 j += 1;
                             }
                             let point = match kind {
@@ -749,7 +774,9 @@ impl Store {
         }
         // Folded gauge buckets store sum+weight, raw points value+1, so
         // this is the mean over original samples, not over stored points.
-        let (sum, n) = points.fold((0.0, 0u64), |(s, n), p| (s + p.value, n + p.weight));
+        let (sum, n) = points.fold((0.0, 0u64), |(s, n), p| {
+            (s + p.value, n.saturating_add(p.weight))
+        });
         if n == 0 {
             None
         } else {
@@ -776,11 +803,13 @@ impl Store {
         for (start, counts) in buckets {
             if *start <= end_ms && start.saturating_add(width) > start_ms {
                 for (sum, count) in sums.iter_mut().zip(counts) {
-                    *sum += count;
+                    *sum = sum.saturating_add(*count);
                 }
             }
         }
-        let total = sums.iter().sum();
+        let total = sums
+            .iter()
+            .fold(0u64, |total, count| total.saturating_add(*count));
         Some((sums, total))
     }
 
@@ -829,7 +858,7 @@ impl Store {
         let mut cumulative = 0u64;
         for (i, count) in counts.iter().enumerate() {
             let before = cumulative;
-            cumulative += count;
+            cumulative = cumulative.saturating_add(*count);
             if (cumulative as f64) >= rank && *count > 0 {
                 if i >= bounds.len() {
                     // +Inf bucket: only a lower bound is known.
@@ -1049,8 +1078,16 @@ impl Store {
     /// re-checked, so a corrupt snapshot cannot smuggle in a state the
     /// store itself could never reach. (A folded gauge sum may be
     /// infinite, from folding finite samples whose sum overflowed; that
-    /// state is reachable, so it round-trips.)
+    /// state is reachable, so it round-trips.) The config itself is
+    /// validated with the same rules [`Store::new`] panics on, reported
+    /// as [`SnapshotError::Invalid`] here, so restore never returns a
+    /// store whose config makes a later operation panic. Folded weights
+    /// and histogram counts saturate at `u64::MAX` on later ingest,
+    /// observation, compaction, and queries (as rejection counters do),
+    /// so even a crafted snapshot carrying `u64::MAX` there cannot make
+    /// a later operation overflow.
     pub fn restore(config: Config, bytes: &[u8]) -> Result<Store, SnapshotError> {
+        validate_config(&config).map_err(SnapshotError::Invalid)?;
         let mut reader = SnapshotReader { bytes, pos: 0 };
         if reader.take(SNAPSHOT_MAGIC.len())? != SNAPSHOT_MAGIC {
             return Err(SnapshotError::BadMagic);
@@ -2465,5 +2502,110 @@ mod tests {
             bad[i] ^= 0xFF;
             let _ = Store::restore(store.config.clone(), &bad);
         }
+    }
+
+    #[test]
+    fn restore_rejects_invalid_config_instead_of_returning_a_panicking_store() {
+        // Store::new panics on these configs; restore must not return Ok
+        // with one (histogram_bucket_ms: 0 divided by zero in observe).
+        let bytes = Store::new(Config::default()).snapshot();
+        for config in [
+            Config {
+                histogram_bucket_ms: 0,
+                ..Config::default()
+            },
+            Config {
+                histogram_bounds: Vec::new(),
+                ..Config::default()
+            },
+            Config {
+                histogram_bounds: vec![1.0, 1.0],
+                ..Config::default()
+            },
+            Config {
+                retention_ms: 0,
+                ..Config::default()
+            },
+            Config {
+                downsample_bucket_ms: 0,
+                ..Config::default()
+            },
+            Config {
+                max_series: 0,
+                ..Config::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    Store::restore(config, &bytes).unwrap_err(),
+                    SnapshotError::Invalid(_)
+                ),
+                "an invalid config must be rejected, not restored"
+            );
+        }
+    }
+
+    /// A snapshot with one gauge series "m": folded points at t=0
+    /// (weight `u64::MAX`) and t=1_000 (weight 1).
+    fn max_weight_gauge_snapshot() -> Vec<u8> {
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_str(&mut bytes, "m");
+        push_u64(&mut bytes, 0); // labels
+        bytes.push(1); // gauge
+        push_u64(&mut bytes, 2);
+        for (timestamp_ms, value, weight) in [(0i64, 10.0f64, u64::MAX), (1_000, 2.0, 1)] {
+            bytes.extend_from_slice(&timestamp_ms.to_le_bytes());
+            push_u64(&mut bytes, value.to_bits());
+            push_u64(&mut bytes, weight);
+            bytes.push(1); // folded
+        }
+        bytes
+    }
+
+    #[test]
+    fn restored_max_folded_weight_saturates_instead_of_overflowing() {
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        // Ingesting onto the folded bucket and querying the mean must
+        // not overflow the weight (debug builds panicked on `+= 1`).
+        let mut store = Store::restore(config.clone(), &max_weight_gauge_snapshot()).unwrap();
+        gauge(&mut store, &key("m"), 0, 1.0);
+        let mean = store.gauge_mean(&key("m"), 0, 1_000).unwrap();
+        assert!(mean.is_finite() && mean >= 0.0, "mean was {mean}");
+        // Compaction re-folding both points sums the weights: saturate.
+        let mut store = Store::restore(config, &max_weight_gauge_snapshot()).unwrap();
+        store.compact(20_000);
+        let mean = store.gauge_mean(&key("m"), 0, 1_000).unwrap();
+        assert!(mean.is_finite() && mean >= 0.0, "mean was {mean}");
+        // The saturated weight round-trips unchanged.
+        let restored = Store::restore(Config::default(), &store.snapshot()).unwrap();
+        assert_eq!(restored.snapshot(), store.snapshot());
+    }
+
+    #[test]
+    fn restored_max_histogram_count_saturates_instead_of_overflowing() {
+        // One histogram series "h", one time bucket, first count u64::MAX.
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_str(&mut bytes, "h");
+        push_u64(&mut bytes, 0); // labels
+        bytes.push(2); // histogram
+        push_u64(&mut bytes, 1); // time buckets
+        bytes.extend_from_slice(&0i64.to_le_bytes());
+        push_u64(&mut bytes, u64::MAX);
+        for _ in 0..DEFAULT_HISTOGRAM_BOUNDS.len() {
+            push_u64(&mut bytes, 0);
+        }
+        let mut store = Store::restore(Config::default(), &bytes).unwrap();
+        // Observing into the saturated bucket, counting, and quantile
+        // queries must saturate, not overflow.
+        store.observe(key("h"), 0, 0.001).unwrap();
+        assert_eq!(store.observation_count(&key("h"), 0, 0), u64::MAX);
+        assert!(store.quantile(&key("h"), 0.5, 0, 0).is_some());
     }
 }
