@@ -1,12 +1,15 @@
 //! Metrics collection and TSDB for rollout analysis and autoscaling (Phase 2).
 //!
-//! First slice of fleetr-project/fleetr-metrics#1: the sans-IO in-memory
-//! TSDB core and the pure rollout-analysis evaluator described in
-//! `docs/metrics.md`. No sockets, files, threads, or system clock: every
-//! timestamp is supplied by the caller (milliseconds since the Unix epoch),
-//! so behaviour is deterministic and unit-testable. Collection (agent
-//! scrape/push), persistence, and the rollback controller are child Issues
-//! listed in the design doc, not this crate slice.
+//! First slice of fleetr-project/fleetr-metrics#1: the sans-IO TSDB core
+//! and the pure rollout-analysis evaluator described in `docs/metrics.md`.
+//! No sockets, files, threads, or system clock: every timestamp is
+//! supplied by the caller (milliseconds since the Unix epoch), so
+//! behaviour is deterministic and unit-testable. The store can encode
+//! itself to versioned snapshot bytes ([`Store::snapshot`]) and restore
+//! from them ([`Store::restore`]), so series can survive a process
+//! restart; writing those bytes somewhere durable, collection (agent
+//! scrape/push), and the rollback controller are child Issues listed in
+//! the design doc, not this crate slice.
 //!
 //! Model summary:
 //! - A series is identified by a metric name plus a canonical label set.
@@ -346,7 +349,7 @@ pub struct CompactReport {
     pub series_dropped: usize,
 }
 
-/// The in-memory TSDB core. Sans-IO: callers feed samples in and run
+/// The TSDB core. Sans-IO: callers feed samples in and run
 /// queries; nothing here reads a clock or touches the network or disk.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -839,6 +842,348 @@ impl Store {
             }
         }
         bounds.last().copied().map(|bound| (bound, true))
+    }
+}
+
+/// Snapshot format magic and version. Layout (all integers little-endian,
+/// floats as their `f64` bit patterns):
+/// magic (4 bytes) | version (u8) | histogram bound count (u64) + bounds |
+/// 10 rejection counters (u64 each, field order of [`RejectionCounters`]) |
+/// series count (u64) | per series: name, label count + label pairs,
+/// kind (u8), then points (count, then timestamp/value/weight/folded per
+/// point) or histogram time buckets (count, then bucket start + one count
+/// per bound plus the `+Inf` count). Strings are a u64 length + UTF-8.
+const SNAPSHOT_MAGIC: &[u8; 4] = b"FLTM";
+const SNAPSHOT_VERSION: u8 = 1;
+
+/// Why [`Store::restore`] rejected a snapshot. Decoding is bounds-checked:
+/// every count is capped by the corresponding [`Config`] limit and by the
+/// bytes actually remaining before anything is allocated for it, so a
+/// truncated or hostile input errors instead of panicking or allocating
+/// unboundedly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotError {
+    BadMagic,
+    UnsupportedVersion(u8),
+    /// Input ended before a complete snapshot was read.
+    Truncated,
+    /// Extra bytes after a complete snapshot.
+    TrailingBytes,
+    /// A count or length exceeds the config cap for it, or the bytes
+    /// remaining in the input.
+    TooLarge(&'static str),
+    /// The snapshot's histogram bounds differ from the config's, so its
+    /// bucket counts would not mean the same thing under this config.
+    BoundsMismatch,
+    /// Structurally complete but violates a store invariant (duplicate
+    /// series, non-increasing timestamps, bad kind byte, ...).
+    Invalid(&'static str),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => write!(f, "not a fleetr-metrics snapshot (bad magic)"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported snapshot version {v}"),
+            Self::Truncated => write!(f, "snapshot is truncated"),
+            Self::TrailingBytes => write!(f, "trailing bytes after snapshot"),
+            Self::TooLarge(what) => write!(f, "snapshot {what} exceeds its limit"),
+            Self::BoundsMismatch => {
+                write!(f, "snapshot histogram bounds differ from the config")
+            }
+            Self::Invalid(what) => write!(f, "invalid snapshot: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_str(out: &mut Vec<u8>, value: &str) {
+    push_u64(out, value.len() as u64);
+    out.extend_from_slice(value.as_bytes());
+}
+
+struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or(SnapshotError::Truncated)?;
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, SnapshotError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u64(&mut self) -> Result<u64, SnapshotError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn i64(&mut self) -> Result<i64, SnapshotError> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn f64(&mut self) -> Result<f64, SnapshotError> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    /// A count that must fit both the config `limit` and the input: each
+    /// entry needs at least `min_entry_bytes`, so a larger count cannot
+    /// be present in the remaining bytes. Checked before allocating.
+    fn count(
+        &mut self,
+        limit: usize,
+        min_entry_bytes: usize,
+        what: &'static str,
+    ) -> Result<usize, SnapshotError> {
+        let raw = self.u64()?;
+        let count = usize::try_from(raw).map_err(|_| SnapshotError::TooLarge(what))?;
+        if count > limit || count > self.remaining() / min_entry_bytes.max(1) {
+            return Err(SnapshotError::TooLarge(what));
+        }
+        Ok(count)
+    }
+
+    fn string(&mut self, what: &'static str) -> Result<String, SnapshotError> {
+        let len = self.count(usize::MAX, 1, what)?;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| SnapshotError::Invalid("non-UTF-8 string"))
+    }
+}
+
+impl Store {
+    /// Encode the whole store -- every series (key, kind, raw and folded
+    /// points, histogram buckets) and the rejection counters -- as
+    /// versioned bytes (see the layout above [`SnapshotError`]). This is
+    /// the persistence primitive: the caller owns writing the bytes
+    /// somewhere durable and handing them back to [`Store::restore`] on
+    /// restart, so series survive an agent restart. Sans-IO, like the
+    /// rest of the crate: no file or clock access here.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.push(SNAPSHOT_VERSION);
+        push_u64(&mut out, self.config.histogram_bounds.len() as u64);
+        for bound in &self.config.histogram_bounds {
+            push_u64(&mut out, bound.to_bits());
+        }
+        let r = &self.rejections;
+        for counter in [
+            r.empty_name,
+            r.duplicate_label,
+            r.too_many_labels,
+            r.non_finite_value,
+            r.negative_counter,
+            r.negative_observation,
+            r.kind_mismatch,
+            r.cardinality_limit,
+            r.point_limit,
+            r.histogram_time_bucket_limit,
+        ] {
+            push_u64(&mut out, counter);
+        }
+        push_u64(&mut out, self.series.len() as u64);
+        for (key, data) in &self.series {
+            push_str(&mut out, &key.name);
+            push_u64(&mut out, key.labels.len() as u64);
+            for (name, value) in &key.labels {
+                push_str(&mut out, name);
+                push_str(&mut out, value);
+            }
+            match data {
+                SeriesData::Points { kind, points } => {
+                    out.push(match kind {
+                        Kind::Counter => 0,
+                        Kind::Gauge => 1,
+                        Kind::Histogram => unreachable!("histogram is its own variant"),
+                    });
+                    push_u64(&mut out, points.len() as u64);
+                    for point in points {
+                        out.extend_from_slice(&point.timestamp_ms.to_le_bytes());
+                        push_u64(&mut out, point.value.to_bits());
+                        push_u64(&mut out, point.weight);
+                        out.push(point.folded as u8);
+                    }
+                }
+                SeriesData::Histogram { buckets } => {
+                    out.push(2);
+                    push_u64(&mut out, buckets.len() as u64);
+                    for (start, counts) in buckets {
+                        out.extend_from_slice(&start.to_le_bytes());
+                        for count in counts {
+                            push_u64(&mut out, *count);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Decode a snapshot taken by [`Store::snapshot`] into a store under
+    /// `config`. The config's caps are enforced on the decoded data
+    /// (series, labels, points, histogram time buckets), and its
+    /// histogram bounds must match the snapshot's exactly, since bucket
+    /// counts are meaningless under different bounds; other config fields
+    /// (retention, bucket widths) may differ and simply govern future
+    /// ingest/compaction. Store invariants ingest maintains -- canonical
+    /// keys, strictly increasing point timestamps, counter points unfolded with weight 1 and finite
+    /// non-negative values, raw gauge points finite with weight 1 -- are
+    /// re-checked, so a corrupt snapshot cannot smuggle in a state the
+    /// store itself could never reach. (A folded gauge sum may be
+    /// infinite, from folding finite samples whose sum overflowed; that
+    /// state is reachable, so it round-trips.)
+    pub fn restore(config: Config, bytes: &[u8]) -> Result<Store, SnapshotError> {
+        let mut reader = SnapshotReader { bytes, pos: 0 };
+        if reader.take(SNAPSHOT_MAGIC.len())? != SNAPSHOT_MAGIC {
+            return Err(SnapshotError::BadMagic);
+        }
+        let version = reader.u8()?;
+        if version != SNAPSHOT_VERSION {
+            return Err(SnapshotError::UnsupportedVersion(version));
+        }
+        let bound_count = reader.count(usize::MAX, 8, "histogram bound count")?;
+        if bound_count != config.histogram_bounds.len() {
+            return Err(SnapshotError::BoundsMismatch);
+        }
+        for &expected in &config.histogram_bounds {
+            if reader.f64()?.to_bits() != expected.to_bits() {
+                return Err(SnapshotError::BoundsMismatch);
+            }
+        }
+        let mut counter = || reader.u64();
+        let rejections = RejectionCounters {
+            empty_name: counter()?,
+            duplicate_label: counter()?,
+            too_many_labels: counter()?,
+            non_finite_value: counter()?,
+            negative_counter: counter()?,
+            negative_observation: counter()?,
+            kind_mismatch: counter()?,
+            cardinality_limit: counter()?,
+            point_limit: counter()?,
+            histogram_time_bucket_limit: counter()?,
+        };
+        // A series needs at least a name length, label count, kind byte
+        // and entry count: 8 + 8 + 1 + 8 bytes.
+        let series_count = reader.count(config.max_series, 25, "series count")?;
+        let mut series = BTreeMap::new();
+        for _ in 0..series_count {
+            let name = reader.string("series name length")?;
+            // Each label is two length-prefixed strings: at least 16 bytes.
+            let label_count = reader.count(config.max_labels, 16, "label count")?;
+            let mut labels = Vec::with_capacity(label_count);
+            for _ in 0..label_count {
+                let label_name = reader.string("label name length")?;
+                let label_value = reader.string("label value length")?;
+                labels.push((label_name, label_value));
+            }
+            let key = SeriesKey::new(name, labels)
+                .map_err(|_| SnapshotError::Invalid("non-canonical series key"))?;
+            let data = match reader.u8()? {
+                kind @ (0 | 1) => {
+                    let kind = if kind == 0 {
+                        Kind::Counter
+                    } else {
+                        Kind::Gauge
+                    };
+                    // Each point is timestamp + value + weight + folded.
+                    let point_count =
+                        reader.count(config.max_points_per_series, 25, "point count")?;
+                    if point_count == 0 {
+                        return Err(SnapshotError::Invalid("series with no points"));
+                    }
+                    let mut points = Vec::with_capacity(point_count);
+                    for _ in 0..point_count {
+                        let point = Point {
+                            timestamp_ms: reader.i64()?,
+                            value: reader.f64()?,
+                            weight: reader.u64()?,
+                            folded: match reader.u8()? {
+                                0 => false,
+                                1 => true,
+                                _ => return Err(SnapshotError::Invalid("folded flag")),
+                            },
+                        };
+                        if points
+                            .last()
+                            .is_some_and(|prev: &Point| prev.timestamp_ms >= point.timestamp_ms)
+                        {
+                            return Err(SnapshotError::Invalid("point timestamps not increasing"));
+                        }
+                        let valid = match (kind, point.folded) {
+                            (Kind::Counter, false) => {
+                                point.weight == 1 && point.value.is_finite() && point.value >= 0.0
+                            }
+                            (Kind::Gauge, false) => point.weight == 1 && point.value.is_finite(),
+                            (Kind::Gauge, true) => point.weight >= 1 && !point.value.is_nan(),
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err(SnapshotError::Invalid("point violates kind invariants"));
+                        }
+                        points.push(point);
+                    }
+                    SeriesData::Points { kind, points }
+                }
+                2 => {
+                    let counts_len = config.histogram_bounds.len() + 1;
+                    // Each time bucket is a start plus counts_len counts.
+                    let bucket_count = reader.count(
+                        config.max_histogram_time_buckets_per_series,
+                        8 + 8 * counts_len,
+                        "histogram time bucket count",
+                    )?;
+                    if bucket_count == 0 {
+                        return Err(SnapshotError::Invalid("histogram series with no buckets"));
+                    }
+                    let mut buckets = BTreeMap::new();
+                    for _ in 0..bucket_count {
+                        let start = reader.i64()?;
+                        let mut counts = Vec::with_capacity(counts_len);
+                        for _ in 0..counts_len {
+                            counts.push(reader.u64()?);
+                        }
+                        if counts.iter().all(|&count| count == 0) {
+                            return Err(SnapshotError::Invalid("empty histogram time bucket"));
+                        }
+                        if buckets.insert(start, counts).is_some() {
+                            return Err(SnapshotError::Invalid("duplicate histogram bucket"));
+                        }
+                    }
+                    SeriesData::Histogram { buckets }
+                }
+                _ => return Err(SnapshotError::Invalid("unknown series kind")),
+            };
+            if series.insert(key, data).is_some() {
+                return Err(SnapshotError::Invalid("duplicate series"));
+            }
+        }
+        if reader.remaining() != 0 {
+            return Err(SnapshotError::TrailingBytes);
+        }
+        Ok(Store {
+            config,
+            series,
+            rejections,
+        })
     }
 }
 
@@ -1882,5 +2227,243 @@ mod tests {
             ..RejectionCounters::default()
         };
         assert_eq!(counters.total(), 10);
+    }
+
+    fn populated_store() -> Store {
+        let config = Config {
+            retention_ms: 1_000_000,
+            raw_retention_ms: 10_000,
+            downsample_bucket_ms: 10_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let requests = labeled("requests_total", "pod", "a");
+        counter(&mut store, &requests, 0, 100.0);
+        counter(&mut store, &requests, 10_000, 160.0);
+        counter(&mut store, &requests, 20_000, 30.0); // reset
+        let load = labeled("load", "pod", "a");
+        gauge(&mut store, &load, 0, 1.0);
+        gauge(&mut store, &load, 2_000, 3.0);
+        gauge(&mut store, &load, 50_000, 2.0);
+        let latency = key("latency_seconds");
+        for value in [0.01, 0.2, 0.2, 30.0] {
+            store.observe(latency.clone(), 0, value).unwrap();
+        }
+        store.observe(latency, 60_000, 0.5).unwrap();
+        // Fold the old gauge points into a downsampled bucket, and record
+        // a rejection, so the snapshot must carry both.
+        store.compact(20_000);
+        let _ = store.ingest(Sample {
+            key: requests,
+            kind: Kind::Counter,
+            timestamp_ms: 30_000,
+            value: -1.0,
+        });
+        store
+    }
+
+    #[test]
+    fn snapshot_restore_round_trips_losslessly() {
+        let store = populated_store();
+        let bytes = store.snapshot();
+        let restored = Store::restore(store.config.clone(), &bytes).unwrap();
+        assert_eq!(restored.series_count(), 3);
+        assert_eq!(restored.rejection_counters(), store.rejection_counters());
+        assert_eq!(restored.rejection_counters().negative_counter, 1);
+        // Queries answer identically, including the folded gauge bucket
+        // (mean of 1.0 and 3.0) and the counter reset correction.
+        let requests = labeled("requests_total", "pod", "a");
+        approx(restored.increase(&requests, 0, 20_000).unwrap(), 90.0, 1e-9);
+        let load = labeled("load", "pod", "a");
+        approx(restored.gauge_mean(&load, 0, 10_000).unwrap(), 2.0, 1e-9);
+        approx(restored.gauge_mean(&load, 0, 60_000).unwrap(), 2.0, 1e-9);
+        let latency = key("latency_seconds");
+        assert_eq!(restored.observation_count(&latency, 0, 120_000), 5);
+        assert_eq!(
+            restored.quantile(&latency, 0.99, 0, 120_000),
+            store.quantile(&latency, 0.99, 0, 120_000)
+        );
+        // Byte-identical re-encode: nothing was dropped or normalised.
+        assert_eq!(restored.snapshot(), bytes);
+        // The restored store keeps ingesting under its config.
+        let mut restored = restored;
+        counter(&mut restored, &requests, 30_000, 40.0);
+        approx(
+            restored.increase(&requests, 0, 30_000).unwrap(),
+            100.0,
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn snapshot_restore_empty_store() {
+        let store = Store::new(Config::default());
+        let restored = Store::restore(Config::default(), &store.snapshot()).unwrap();
+        assert_eq!(restored.series_count(), 0);
+        assert_eq!(restored.snapshot(), store.snapshot());
+    }
+
+    #[test]
+    fn restore_rejects_bad_magic_version_truncation_and_trailing_bytes() {
+        let store = populated_store();
+        let bytes = store.snapshot();
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert_eq!(
+            Store::restore(store.config.clone(), &bad).unwrap_err(),
+            SnapshotError::BadMagic
+        );
+        let mut bad = bytes.clone();
+        bad[4] = SNAPSHOT_VERSION + 1;
+        assert_eq!(
+            Store::restore(store.config.clone(), &bad).unwrap_err(),
+            SnapshotError::UnsupportedVersion(SNAPSHOT_VERSION + 1)
+        );
+        // Every strict prefix is truncated (or bad magic for the empty
+        // one): never a panic, never a partial store.
+        for end in 0..bytes.len() {
+            assert!(
+                Store::restore(store.config.clone(), &bytes[..end]).is_err(),
+                "prefix of {end} bytes must not restore"
+            );
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert_eq!(
+            Store::restore(store.config.clone(), &bad).unwrap_err(),
+            SnapshotError::TrailingBytes
+        );
+    }
+
+    /// A snapshot header (magic, version, default bounds, zero counters)
+    /// followed by `tail`, for crafting corrupt bodies.
+    fn snapshot_header() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.push(SNAPSHOT_VERSION);
+        push_u64(&mut out, DEFAULT_HISTOGRAM_BOUNDS.len() as u64);
+        for bound in DEFAULT_HISTOGRAM_BOUNDS {
+            push_u64(&mut out, bound.to_bits());
+        }
+        for _ in 0..10 {
+            push_u64(&mut out, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn restore_rejects_oversized_counts_without_allocating() {
+        // A series count no input could back: rejected by the cap /
+        // remaining-bytes check, not by trying to read that many series.
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, u64::MAX);
+        assert_eq!(
+            Store::restore(Config::default(), &bytes).unwrap_err(),
+            SnapshotError::TooLarge("series count")
+        );
+        // One series claiming an absurd point count.
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_str(&mut bytes, "m");
+        push_u64(&mut bytes, 0); // labels
+        bytes.push(0); // counter
+        push_u64(&mut bytes, u64::MAX);
+        assert_eq!(
+            Store::restore(Config::default(), &bytes).unwrap_err(),
+            SnapshotError::TooLarge("point count")
+        );
+        // An absurd name length.
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_u64(&mut bytes, u64::MAX);
+        assert!(matches!(
+            Store::restore(Config::default(), &bytes).unwrap_err(),
+            SnapshotError::TooLarge(_)
+        ));
+    }
+
+    #[test]
+    fn restore_respects_config_caps_and_bounds() {
+        let store = populated_store();
+        let bytes = store.snapshot();
+        let base = store.config.clone();
+        // 3 series, 1 label each, up to 3 points, 2 histogram buckets.
+        for config in [
+            Config {
+                max_series: 2,
+                ..base.clone()
+            },
+            Config {
+                max_labels: 0,
+                ..base.clone()
+            },
+            Config {
+                max_points_per_series: 2,
+                ..base.clone()
+            },
+            Config {
+                max_histogram_time_buckets_per_series: 1,
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                matches!(
+                    Store::restore(config, &bytes).unwrap_err(),
+                    SnapshotError::TooLarge(_)
+                ),
+                "a tighter cap must reject the snapshot"
+            );
+        }
+        let config = Config {
+            histogram_bounds: vec![0.1, 1.0],
+            ..base
+        };
+        assert_eq!(
+            Store::restore(config, &bytes).unwrap_err(),
+            SnapshotError::BoundsMismatch
+        );
+    }
+
+    #[test]
+    fn restore_rejects_invariant_violations() {
+        // Folded counter point: ingest/compact can never produce one.
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_str(&mut bytes, "m");
+        push_u64(&mut bytes, 0);
+        bytes.push(0); // counter
+        push_u64(&mut bytes, 1);
+        bytes.extend_from_slice(&0i64.to_le_bytes());
+        push_u64(&mut bytes, 1.0f64.to_bits());
+        push_u64(&mut bytes, 2); // weight
+        bytes.push(1); // folded
+        assert!(matches!(
+            Store::restore(Config::default(), &bytes).unwrap_err(),
+            SnapshotError::Invalid(_)
+        ));
+        // Unknown kind byte. (Long name so the series-count
+        // remaining-bytes floor does not reject it first.)
+        let mut bytes = snapshot_header();
+        push_u64(&mut bytes, 1);
+        push_str(&mut bytes, "metric_name_long_enough");
+        push_u64(&mut bytes, 0);
+        bytes.push(9);
+        assert!(matches!(
+            Store::restore(Config::default(), &bytes).unwrap_err(),
+            SnapshotError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn restore_never_panics_on_single_byte_corruption() {
+        // Every single-byte flip of a valid snapshot either restores
+        // (a counter or count byte) or errors; it must never panic.
+        let store = populated_store();
+        let bytes = store.snapshot();
+        for i in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0xFF;
+            let _ = Store::restore(store.config.clone(), &bad);
+        }
     }
 }
