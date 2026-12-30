@@ -92,8 +92,10 @@ pub struct Sample {
     pub value: f64,
 }
 
-/// Why a sample or observation was rejected. Rejection never mutates the
-/// store, so a bad producer cannot corrupt existing series.
+/// Why a sample or observation was rejected. Rejection never mutates any
+/// series, so a bad producer cannot corrupt existing data; the only state
+/// it changes is the matching [`RejectionCounters`] counter, so hitting a
+/// cap is visible instead of silent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestError {
     EmptyName,
@@ -158,6 +160,60 @@ impl fmt::Display for IngestError {
 }
 
 impl std::error::Error for IngestError {}
+
+/// How many samples or observations have been rejected, by reason: one
+/// counter per [`IngestError`] variant, so a new variant cannot be added
+/// without deciding which counter it increments (the recording match is
+/// exhaustive). Counters only ever increase, are never reset by
+/// [`Store::compact`], and survive series being dropped, so a producer
+/// that keeps hitting a cap stays visible after its series churn away.
+/// Read them with [`Store::rejection_counters`]; exposing them as
+/// ingested series or over a transport is out of scope here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RejectionCounters {
+    pub empty_name: u64,
+    pub duplicate_label: u64,
+    pub too_many_labels: u64,
+    pub non_finite_value: u64,
+    pub negative_counter: u64,
+    pub negative_observation: u64,
+    pub kind_mismatch: u64,
+    pub cardinality_limit: u64,
+    pub point_limit: u64,
+    pub histogram_time_bucket_limit: u64,
+}
+
+impl RejectionCounters {
+    /// Total rejections across every reason.
+    pub fn total(&self) -> u64 {
+        self.empty_name
+            + self.duplicate_label
+            + self.too_many_labels
+            + self.non_finite_value
+            + self.negative_counter
+            + self.negative_observation
+            + self.kind_mismatch
+            + self.cardinality_limit
+            + self.point_limit
+            + self.histogram_time_bucket_limit
+    }
+
+    fn record(&mut self, error: &IngestError) {
+        let counter = match error {
+            IngestError::EmptyName => &mut self.empty_name,
+            IngestError::DuplicateLabel(_) => &mut self.duplicate_label,
+            IngestError::TooManyLabels { .. } => &mut self.too_many_labels,
+            IngestError::NonFiniteValue => &mut self.non_finite_value,
+            IngestError::NegativeCounter => &mut self.negative_counter,
+            IngestError::NegativeObservation => &mut self.negative_observation,
+            IngestError::KindMismatch { .. } => &mut self.kind_mismatch,
+            IngestError::CardinalityLimit { .. } => &mut self.cardinality_limit,
+            IngestError::PointLimit { .. } => &mut self.point_limit,
+            IngestError::HistogramTimeBucketLimit { .. } => &mut self.histogram_time_bucket_limit,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
 
 /// Bounds that keep the store's memory finite. All durations are
 /// milliseconds; timestamps are caller-supplied.
@@ -289,6 +345,7 @@ pub struct CompactReport {
 pub struct Store {
     config: Config,
     series: BTreeMap<SeriesKey, SeriesData>,
+    rejections: RejectionCounters,
 }
 
 impl Store {
@@ -320,6 +377,7 @@ impl Store {
         Self {
             config,
             series: BTreeMap::new(),
+            rejections: RejectionCounters::default(),
         }
     }
 
@@ -327,11 +385,49 @@ impl Store {
         self.series.len()
     }
 
+    /// Rejection counters by reason, accumulated over this store's whole
+    /// life. Every sample or observation [`Store::ingest`] or
+    /// [`Store::observe`] rejects increments exactly the counter for its
+    /// [`IngestError`] variant; an accepted sample increments nothing.
+    /// Key-construction rejections ([`IngestError::EmptyName`],
+    /// [`IngestError::DuplicateLabel`]) happen before a sample reaches
+    /// the store, so they are counted only when the caller reports them
+    /// through [`Store::record_key_rejection`].
+    pub fn rejection_counters(&self) -> RejectionCounters {
+        self.rejections
+    }
+
+    /// Count a [`SeriesKey::new`] rejection against this store. That
+    /// constructor runs before ingest, so the store cannot see the
+    /// failure on its own; the caller that tried to build the key for a
+    /// sample destined for this store reports it here, keeping
+    /// empty-name and duplicate-label rejections as visible as cap hits.
+    /// Only `EmptyName` and `DuplicateLabel` are recorded: every other
+    /// variant is already counted by `ingest`/`observe` when they return
+    /// it, so passing one of those here is a no-op rather than a
+    /// double count.
+    pub fn record_key_rejection(&mut self, error: &IngestError) {
+        if matches!(
+            error,
+            IngestError::EmptyName | IngestError::DuplicateLabel(_)
+        ) {
+            self.rejections.record(error);
+        }
+    }
+
     /// Ingest one counter or gauge sample. Out-of-order samples are
     /// inserted in timestamp order; a sample whose timestamp already
     /// exists replaces that point, so redelivery after a partition is
     /// idempotent instead of double-counting.
     pub fn ingest(&mut self, sample: Sample) -> Result<(), IngestError> {
+        let result = self.ingest_inner(sample);
+        if let Err(error) = &result {
+            self.rejections.record(error);
+        }
+        result
+    }
+
+    fn ingest_inner(&mut self, sample: Sample) -> Result<(), IngestError> {
         if sample.kind == Kind::Histogram {
             return Err(IngestError::KindMismatch {
                 existing: Kind::Histogram,
@@ -393,6 +489,19 @@ impl Store {
     /// only the count of its value bucket, aggregated into a time bucket,
     /// is kept. That is what makes p99 answerable at bounded memory.
     pub fn observe(
+        &mut self,
+        key: SeriesKey,
+        timestamp_ms: i64,
+        value: f64,
+    ) -> Result<(), IngestError> {
+        let result = self.observe_inner(key, timestamp_ms, value);
+        if let Err(error) = &result {
+            self.rejections.record(error);
+        }
+        result
+    }
+
+    fn observe_inner(
         &mut self,
         key: SeriesKey,
         timestamp_ms: i64,
@@ -1551,5 +1660,198 @@ mod tests {
             evaluate_quantile(&store, &key("latency"), 0.99, &rule, i64::MIN),
             Verdict::InsufficientData { samples: 0 }
         );
+    }
+
+    #[test]
+    fn every_rejection_reason_increments_exactly_its_own_counter() {
+        // Small caps so every limit reason is reachable in one store.
+        let config = Config {
+            max_series: 3,
+            max_labels: 1,
+            max_points_per_series: 2,
+            max_histogram_time_buckets_per_series: 1,
+            histogram_bucket_ms: 1_000,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let mut expected = RejectionCounters::default();
+        assert_eq!(store.rejection_counters(), expected);
+        // After each rejection, exactly the named counter may have moved:
+        // comparing the whole struct catches a reason wired to the wrong
+        // counter, which a final "each is 1" check could not.
+        macro_rules! only {
+            ($field:ident) => {{
+                expected.$field += 1;
+                assert_eq!(store.rejection_counters(), expected);
+            }};
+        }
+
+        // Key-construction rejections happen before ingest; the caller
+        // reports them, and only those two reasons are recorded that way.
+        let err = SeriesKey::new("", vec![]).unwrap_err();
+        assert_eq!(err, IngestError::EmptyName);
+        store.record_key_rejection(&err);
+        only!(empty_name);
+        let err = SeriesKey::new(
+            "m",
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("a".to_string(), "2".to_string()),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(err, IngestError::DuplicateLabel(_)));
+        store.record_key_rejection(&err);
+        only!(duplicate_label);
+        // A non-key error passed to record_key_rejection must not count:
+        // ingest/observe already count those when they return them.
+        store.record_key_rejection(&IngestError::NonFiniteValue);
+        assert_eq!(store.rejection_counters(), expected);
+
+        let two_labels = SeriesKey::new(
+            "m",
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            store.ingest(Sample {
+                key: two_labels,
+                kind: Kind::Counter,
+                timestamp_ms: 0,
+                value: 1.0,
+            }),
+            Err(IngestError::TooManyLabels { limit: 1 })
+        ));
+        only!(too_many_labels);
+
+        assert_eq!(
+            store.ingest(Sample {
+                key: key("nan"),
+                kind: Kind::Gauge,
+                timestamp_ms: 0,
+                value: f64::NAN,
+            }),
+            Err(IngestError::NonFiniteValue)
+        );
+        only!(non_finite_value);
+
+        assert_eq!(
+            store.ingest(Sample {
+                key: key("neg"),
+                kind: Kind::Counter,
+                timestamp_ms: 0,
+                value: -1.0,
+            }),
+            Err(IngestError::NegativeCounter)
+        );
+        only!(negative_counter);
+
+        assert_eq!(
+            store.observe(key("latency"), 0, -1.0),
+            Err(IngestError::NegativeObservation)
+        );
+        only!(negative_observation);
+
+        // Accepted samples increment nothing.
+        let c = key("c");
+        counter(&mut store, &c, 0, 1.0);
+        assert_eq!(store.rejection_counters(), expected);
+
+        assert!(matches!(
+            store.ingest(Sample {
+                key: c.clone(),
+                kind: Kind::Gauge,
+                timestamp_ms: 0,
+                value: 1.0,
+            }),
+            Err(IngestError::KindMismatch { .. })
+        ));
+        only!(kind_mismatch);
+
+        counter(&mut store, &c, 1_000, 2.0); // second point reaches the cap
+        assert_eq!(store.rejection_counters(), expected);
+        assert_eq!(
+            store.ingest(Sample {
+                key: c.clone(),
+                kind: Kind::Counter,
+                timestamp_ms: 2_000,
+                value: 3.0,
+            }),
+            Err(IngestError::PointLimit { limit: 2 })
+        );
+        only!(point_limit);
+
+        let h = key("h");
+        store.observe(h.clone(), 0, 0.1).unwrap();
+        assert_eq!(store.rejection_counters(), expected);
+        assert_eq!(
+            store.observe(h.clone(), 1_000, 0.1),
+            Err(IngestError::HistogramTimeBucketLimit { limit: 1 })
+        );
+        only!(histogram_time_bucket_limit);
+
+        // Third series fills the cardinality cap; a fourth is refused.
+        gauge(&mut store, &key("g"), 0, 1.0);
+        assert_eq!(store.rejection_counters(), expected);
+        assert_eq!(
+            store.ingest(Sample {
+                key: key("x"),
+                kind: Kind::Counter,
+                timestamp_ms: 0,
+                value: 1.0,
+            }),
+            Err(IngestError::CardinalityLimit { limit: 3 })
+        );
+        only!(cardinality_limit);
+
+        // Every reason fired exactly once, and no rejected sample
+        // mutated a series: only c, h, and g exist, with the accepted
+        // points/observations only.
+        assert_eq!(store.rejection_counters().total(), 10);
+        assert_eq!(store.series_count(), 3);
+        approx(store.increase(&c, 0, 2_000).unwrap(), 1.0, 1e-9);
+        assert_eq!(store.observation_count(&h, 0, 1_000), 1);
+
+        // A subsequent accepted sample still increments nothing.
+        gauge(&mut store, &key("g"), 1_000, 2.0);
+        assert_eq!(store.rejection_counters(), expected);
+    }
+
+    #[test]
+    fn rejection_counters_survive_compact_dropping_series() {
+        let config = Config {
+            retention_ms: 10_000,
+            raw_retention_ms: 10_000,
+            max_series: 1,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        counter(&mut store, &labeled("m", "pod", "old"), 0, 1.0);
+        assert!(matches!(
+            store.ingest(Sample {
+                key: labeled("m", "pod", "new"),
+                kind: Kind::Counter,
+                timestamp_ms: 20_000,
+                value: 1.0,
+            }),
+            Err(IngestError::CardinalityLimit { .. })
+        ));
+        let before = store.rejection_counters();
+        assert_eq!(before.cardinality_limit, 1);
+        assert_eq!(before.total(), 1);
+
+        // Compaction drops the only series and frees the cap, but the
+        // counter is a lifetime total: resetting it here would hide the
+        // producer that hit the cap.
+        let report = store.compact(20_000);
+        assert_eq!(report.series_dropped, 1);
+        assert_eq!(store.series_count(), 0);
+        assert_eq!(store.rejection_counters(), before);
+
+        counter(&mut store, &labeled("m", "pod", "new"), 20_000, 1.0);
+        assert_eq!(store.rejection_counters(), before);
     }
 }
