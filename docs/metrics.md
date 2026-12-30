@@ -131,10 +131,19 @@ core can be backed by disk without changing queries:
   time buckets, each bucket holding `histogram_bounds.len() + 1` counts.
   Sizing that product to the machine's memory is the operator's job;
   the caps guarantee the bound, not a particular byte total.
-  Rejections must be counted and surfaced (child Issue) — a silent cap
-  would hide exactly the misbehaving producer it protects against. Until
-  that child lands, every rejection is surfaced to the caller as the
-  `IngestError` above, consistently across all cap kinds.
+  Rejections are counted and surfaced — a silent cap would hide exactly
+  the misbehaving producer it protects against. Every rejection is
+  returned to the caller as an `IngestError` and increments exactly one
+  per-reason counter in `Store::rejection_counters()` (one counter per
+  `IngestError` variant: cardinality, point and histogram time-bucket
+  caps, too many labels, kind mismatch, non-finite or negative values),
+  consistently across all cap kinds. The counters only increase, survive
+  `compact` and series being dropped, and an accepted sample increments
+  none of them. Empty-name and duplicate-label rejections happen in
+  `SeriesKey::new`, before a sample reaches the store, so the caller
+  reports those through `Store::record_key_rejection` to count them the
+  same way. Exposing the counters as ingested series or over a transport
+  is not done here; reading them is the caller's job.
 
 ## Query surface
 
@@ -207,10 +216,12 @@ the planner to file in their repos; none are implemented here.
 1. **Persist the TSDB: append segments + reload** — fleetr-metrics.
    Scope: on-disk segment format above, crash-safe append, reload into
    the same `Store`, compaction rewriting. Depends on: this Issue.
-2. **Count and surface ingest rejections** — fleetr-metrics. Scope:
-   rejection counters by reason (cardinality, per-series point and
-   histogram time-bucket caps, kind, non-finite) exposed as series, so
-   cap hits are visible. Depends on: this Issue.
+2. **Count and surface ingest rejections** — fleetr-metrics. Done:
+   per-reason rejection counters (one per `IngestError` variant) on the
+   store, readable via `Store::rejection_counters()`, with
+   key-construction rejections reported via `record_key_rejection`, so
+   cap hits are visible instead of silent. Exposing them as series or
+   over a transport remains for a later child if a consumer needs it.
 3. **Agent metrics collection and push** — fleetr-agent (companion in
    fleetr for wiring). Scope: per-Pod CPU/memory/restart counters and
    gauges, 15s batched push, producer-side buffering across partitions.
