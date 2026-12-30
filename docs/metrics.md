@@ -8,8 +8,9 @@ threshold breach (fleetr `docs/PLAN.md`). GOAL.md requires verification
 with fake metrics and synthetic traffic, and simulator-measured
 false-action rates; that is only possible if the core is deterministic.
 
-Status: the sans-IO in-memory core and the analysis evaluator in
-`src/lib.rs` are implemented and tested. Collection, persistence, the
+Status: the sans-IO core, the analysis evaluator, and the versioned
+snapshot/restore persistence primitive in `src/lib.rs` are implemented
+and tested. Collection, wiring snapshot bytes to durable storage, the
 `rollout.analysis` API field, and the rollback controller are child
 Issues at the end of this document, not implemented here.
 
@@ -74,14 +75,26 @@ simulator measuring verdict flips versus a no-partition run.
 
 ## TSDB storage
 
-First slice is in-memory only; the append format is designed so the same
-core can be backed by disk without changing queries:
+The core is in-memory, with a versioned whole-store snapshot as the
+persistence primitive, so the same core can be backed by disk without
+changing queries:
 
-- **Append format** (child Issue): per-series append-only segments of
-  `(timestamp_ms, value)` for points and `(bucket_start, counts)` for
-  histograms, written in ingest order, compacted by the same
-  retention/downsampling rules. No general index: queries are
-  series-key + time window only (see query surface).
+- **Snapshot/restore**: `Store::snapshot()` encodes every series (key,
+  kind, raw and folded points, histogram time buckets) and the rejection
+  counters to bytes with a magic + version header and the histogram
+  bounds; `Store::restore(config, bytes)` decodes bounds-checked --
+  truncated, bad-magic, unknown-version, trailing-byte, and
+  oversized-count inputs error, never panic or allocate unboundedly
+  (counts are capped by the config limits and the remaining bytes) --
+  and enforces the config caps and bounds on the decoded data. The
+  caller owns writing the bytes somewhere durable; that wiring is a
+  child Issue.
+- **Append format** (child Issue, if whole-store snapshots prove too
+  coarse): per-series append-only segments of `(timestamp_ms, value)`
+  for points and `(bucket_start, counts)` for histograms, written in
+  ingest order, compacted by the same retention/downsampling rules. No
+  general index: queries are series-key + time window only (see query
+  surface).
 - **Retention tiers** (defaults, all configurable): raw points 6h,
   downsampled points 7d total retention. `compact(now)` drops points
   older than retention, folds older-than-raw points into 5-minute
@@ -213,9 +226,11 @@ controller is allowed to act on verdicts.
 Proposed, sequenced for the runner. Cross-repo children are listed for
 the planner to file in their repos; none are implemented here.
 
-1. **Persist the TSDB: append segments + reload** — fleetr-metrics.
-   Scope: on-disk segment format above, crash-safe append, reload into
-   the same `Store`, compaction rewriting. Depends on: this Issue.
+1. **Persist the TSDB** — fleetr-metrics / fleetr. Done in this crate:
+   the versioned snapshot/restore primitive above. Remaining: wiring it
+   into the agent (write snapshot bytes durably, restore on start), and
+   append segments only if snapshots prove too coarse. Depends on: this
+   Issue.
 2. **Count and surface ingest rejections** — fleetr-metrics. Done:
    per-reason rejection counters (one per `IngestError` variant) on the
    store, readable via `Store::rejection_counters()`, with
