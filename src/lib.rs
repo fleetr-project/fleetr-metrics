@@ -184,18 +184,25 @@ pub struct RejectionCounters {
 }
 
 impl RejectionCounters {
-    /// Total rejections across every reason.
+    /// Total rejections across every reason. Saturates at `u64::MAX`,
+    /// matching `record`: the fields are public, so a caller can
+    /// construct counters whose plain sum would overflow even though a
+    /// store cannot reach that state.
     pub fn total(&self) -> u64 {
-        self.empty_name
-            + self.duplicate_label
-            + self.too_many_labels
-            + self.non_finite_value
-            + self.negative_counter
-            + self.negative_observation
-            + self.kind_mismatch
-            + self.cardinality_limit
-            + self.point_limit
-            + self.histogram_time_bucket_limit
+        [
+            self.empty_name,
+            self.duplicate_label,
+            self.too_many_labels,
+            self.non_finite_value,
+            self.negative_counter,
+            self.negative_observation,
+            self.kind_mismatch,
+            self.cardinality_limit,
+            self.point_limit,
+            self.histogram_time_bucket_limit,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
     }
 
     fn record(&mut self, error: &IngestError) {
@@ -1853,5 +1860,27 @@ mod tests {
 
         counter(&mut store, &labeled("m", "pod", "new"), 20_000, 1.0);
         assert_eq!(store.rejection_counters(), before);
+    }
+
+    #[test]
+    fn rejection_counter_total_saturates_instead_of_overflowing() {
+        // The fields are public, so this value is constructible even
+        // though a store cannot reach it: a plain sum panics in debug
+        // builds and wraps in release, while record() saturates.
+        let counters = RejectionCounters {
+            empty_name: u64::MAX,
+            duplicate_label: 1,
+            ..RejectionCounters::default()
+        };
+        assert_eq!(counters.total(), u64::MAX);
+
+        // Saturation must not mask the ordinary sum.
+        let counters = RejectionCounters {
+            empty_name: 2,
+            point_limit: 3,
+            histogram_time_bucket_limit: 5,
+            ..RejectionCounters::default()
+        };
+        assert_eq!(counters.total(), 10);
     }
 }
