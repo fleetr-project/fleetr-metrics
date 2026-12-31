@@ -89,6 +89,21 @@ changing queries:
   and enforces the config caps and bounds on the decoded data. The
   caller owns writing the bytes somewhere durable; that wiring is a
   child Issue.
+- **Snapshot merge** (fleetr-metrics#9): `Store::merge_snapshot(bytes)`
+  absorbs another node's snapshot, the core a cluster-wide aggregation
+  tier needs; the transport is integration work. It is atomic (a
+  corrupt/truncated/version-mismatched snapshot changes nothing and
+  returns the `SnapshotError`), idempotent (identical points and
+  histogram time buckets dedupe, so a re-push after a disconnect adds
+  nothing; histogram counts and folded gauge aggregates are never
+  summed, which would double-count re-pushes), and deterministic on
+  conflict: stored data wins -- a different value at a stored
+  timestamp, different counts at a stored bucket start, or a kind
+  mismatch is skipped and counted, never overwritten, so a counter
+  cannot go backwards under a reader. This store's series/label/
+  point/bucket caps apply as for ingest, with drops counted in the
+  returned `MergeReport`; retention applies at the next `compact`,
+  as for ingest. The sender's rejection counters are not merged.
 - **Append format** (child Issue, if whole-store snapshots prove too
   coarse): per-series append-only segments of `(timestamp_ms, value)`
   for points and `(bucket_start, counts)` for histograms, written in
