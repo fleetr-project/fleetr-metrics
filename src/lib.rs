@@ -7,7 +7,9 @@
 //! behaviour is deterministic and unit-testable. The store can encode
 //! itself to versioned snapshot bytes ([`Store::snapshot`]) and restore
 //! from them ([`Store::restore`]), so series can survive a process
-//! restart; writing those bytes somewhere durable, collection (agent
+//! restart, and can absorb another node's snapshot
+//! ([`Store::merge_snapshot`]) for cluster-wide aggregation; writing
+//! those bytes somewhere durable, collection (agent
 //! scrape/push), and the rollback controller are child Issues listed in
 //! the design doc, not this crate slice.
 //!
@@ -1222,6 +1224,171 @@ impl Store {
             rejections,
         })
     }
+
+    /// Merge another node's snapshot (bytes from [`Store::snapshot`])
+    /// into this store: the sans-IO core a cluster-wide aggregation
+    /// tier needs. The transport that carries the bytes is integration
+    /// work; the merge semantics live here.
+    ///
+    /// - **Atomic**: the snapshot is fully decoded and validated first
+    ///   (the same validation as [`Store::restore`], including the
+    ///   histogram-bounds match). A corrupt, truncated, or
+    ///   version-mismatched snapshot returns the [`SnapshotError`] and
+    ///   changes nothing.
+    /// - **Idempotent**: merging the same snapshot twice adds nothing
+    ///   the second time. A point identical to the stored one (same
+    ///   series, timestamp, value, weight, and folded state), and a
+    ///   histogram time bucket with identical counts at the same bucket
+    ///   start, count as `duplicates`, so a node re-pushing after a
+    ///   disconnect cannot double-count. (Histogram counts are never
+    ///   added together, and folded gauge aggregates are never summed,
+    ///   for exactly this reason: without provenance, summing would
+    ///   double-count every re-push.)
+    /// - **Deterministic conflicts, stored data wins**: an incoming
+    ///   point at a stored timestamp with a different value (or weight
+    ///   / folded state), a histogram bucket with different counts, or
+    ///   a series whose kind differs from the stored series under the
+    ///   same key is skipped and counted in `conflicts`, never
+    ///   silently overwritten -- a counter must not go backwards under
+    ///   a reader because another node reported an older reading.
+    /// - **Bounds hold**: this store's caps apply exactly as for
+    ///   ingest. A new series past `max_series`, a series with more
+    ///   than `max_labels` labels, points past
+    ///   `max_points_per_series`, and histogram time buckets past
+    ///   `max_histogram_time_buckets_per_series` are dropped and
+    ///   counted in the report, never silent. Incoming series are
+    ///   processed in key order, so which series win a nearly-full cap
+    ///   is deterministic. Caps are this store's, not the sender's: a
+    ///   snapshot taken under looser caps merges what fits and reports
+    ///   the rest. Retention is not applied here (merge has no `now`,
+    ///   exactly like ingest); merged data is subject to the next
+    ///   [`Store::compact`] like ingested data.
+    ///
+    /// The sender's rejection counters are not merged: they describe
+    /// the sender's producers, and merging them would double-count on
+    /// every re-push.
+    pub fn merge_snapshot(&mut self, bytes: &[u8]) -> Result<MergeReport, SnapshotError> {
+        // Decode under this store's config but with the caps lifted:
+        // restore's caps would reject the whole snapshot, while merge
+        // must drop-and-count what does not fit. Allocation stays
+        // bounded by the input length (every count is checked against
+        // the remaining bytes), and the histogram bounds must still
+        // match exactly or bucket counts would change meaning.
+        let mut decode_config = self.config.clone();
+        decode_config.max_series = usize::MAX;
+        decode_config.max_labels = usize::MAX;
+        decode_config.max_points_per_series = usize::MAX;
+        decode_config.max_histogram_time_buckets_per_series = usize::MAX;
+        let incoming = Store::restore(decode_config, bytes)?;
+
+        let mut report = MergeReport::default();
+        for (key, data) in incoming.series {
+            let incoming_len = match &data {
+                SeriesData::Points { points, .. } => points.len(),
+                SeriesData::Histogram { buckets } => buckets.len(),
+            };
+            if let Some(existing) = self.series.get(&key) {
+                if existing.kind() != data.kind() {
+                    report.conflicts += incoming_len;
+                    continue;
+                }
+            } else if key.labels.len() > self.config.max_labels
+                || self.series.len() >= self.config.max_series
+            {
+                report.series_dropped += 1;
+                report.dropped += incoming_len;
+                continue;
+            }
+            let is_new = !self.series.contains_key(&key);
+            let existing = self.series.entry(key).or_insert_with(|| match &data {
+                SeriesData::Points { kind, .. } => SeriesData::Points {
+                    kind: *kind,
+                    points: Vec::new(),
+                },
+                SeriesData::Histogram { .. } => SeriesData::Histogram {
+                    buckets: BTreeMap::new(),
+                },
+            });
+            if is_new {
+                report.series_added += 1;
+            }
+            match (existing, data) {
+                (
+                    SeriesData::Points { points, .. },
+                    SeriesData::Points {
+                        points: incoming_points,
+                        ..
+                    },
+                ) => {
+                    let limit = self.config.max_points_per_series;
+                    for point in incoming_points {
+                        match points.binary_search_by_key(&point.timestamp_ms, |p| p.timestamp_ms) {
+                            Ok(i) if points[i] == point => report.duplicates += 1,
+                            Ok(_) => report.conflicts += 1,
+                            Err(_) if points.len() >= limit => report.dropped += 1,
+                            Err(i) => {
+                                points.insert(i, point);
+                                report.points_added += 1;
+                            }
+                        }
+                    }
+                }
+                (
+                    SeriesData::Histogram { buckets },
+                    SeriesData::Histogram {
+                        buckets: incoming_buckets,
+                    },
+                ) => {
+                    let limit = self.config.max_histogram_time_buckets_per_series;
+                    for (start, counts) in incoming_buckets {
+                        match buckets.get(&start) {
+                            Some(stored) if *stored == counts => report.duplicates += 1,
+                            Some(_) => report.conflicts += 1,
+                            None if buckets.len() >= limit => report.dropped += 1,
+                            None => {
+                                buckets.insert(start, counts);
+                                report.histogram_buckets_added += 1;
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("kind checked above"),
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// What one [`Store::merge_snapshot`] call did with the incoming
+/// snapshot, so nothing merged, deduplicated, conflicted, or dropped is
+/// silent. Every incoming point and histogram time bucket is counted in
+/// exactly one of `points_added` / `histogram_buckets_added`,
+/// `duplicates`, `conflicts`, or `dropped`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MergeReport {
+    /// New series created in this store.
+    pub series_added: usize,
+    /// Incoming series skipped whole because they would exceed the
+    /// series cap or the label cap (their points/buckets are also in
+    /// `dropped`).
+    pub series_dropped: usize,
+    /// Counter/gauge points inserted at new timestamps.
+    pub points_added: usize,
+    /// Histogram time buckets inserted at new bucket starts.
+    pub histogram_buckets_added: usize,
+    /// Incoming points/buckets identical to what is already stored
+    /// (same series, timestamp/bucket start, and value/counts): a
+    /// re-push after a disconnect lands here, not as new data.
+    pub duplicates: usize,
+    /// Incoming points/buckets that disagree with stored data -- a
+    /// different value, weight, or folded state at a stored timestamp,
+    /// different counts at a stored histogram bucket start, or a kind
+    /// mismatch for the whole series. The stored data wins; see
+    /// [`Store::merge_snapshot`].
+    pub conflicts: usize,
+    /// Incoming points/buckets refused by a cap (series, label,
+    /// per-series point, or per-series histogram time-bucket cap).
+    pub dropped: usize,
 }
 
 /// A rollout-analysis threshold rule, as referenced by a Deployment's
@@ -2607,5 +2774,221 @@ mod tests {
         store.observe(key("h"), 0, 0.001).unwrap();
         assert_eq!(store.observation_count(&key("h"), 0, 0), u64::MAX);
         assert!(store.quantile(&key("h"), 0.5, 0, 0).is_some());
+    }
+
+    #[test]
+    fn merge_snapshot_is_idempotent_with_exact_counts() {
+        let mut source = Store::new(Config::default());
+        counter(&mut source, &key("c"), 0, 10.0);
+        counter(&mut source, &key("c"), 10_000, 25.0);
+        counter(&mut source, &key("d"), 0, 1.0);
+        source.observe(key("h"), 0, 0.02).unwrap();
+        let bytes = source.snapshot();
+
+        let mut store = Store::new(Config::default());
+        counter(&mut store, &key("c"), 0, 10.0); // already have this point
+        let first = store.merge_snapshot(&bytes).unwrap();
+        assert_eq!(
+            first,
+            MergeReport {
+                series_added: 2, // d and h; c already existed
+                series_dropped: 0,
+                points_added: 2,
+                histogram_buckets_added: 1,
+                duplicates: 1,
+                conflicts: 0,
+                dropped: 0,
+            }
+        );
+        let after_first = store.snapshot();
+        // Re-push after a disconnect: everything is a duplicate, the
+        // store is byte-identical, no point or count doubles.
+        let second = store.merge_snapshot(&bytes).unwrap();
+        assert_eq!(
+            second,
+            MergeReport {
+                series_added: 0,
+                series_dropped: 0,
+                points_added: 0,
+                histogram_buckets_added: 0,
+                duplicates: 4,
+                conflicts: 0,
+                dropped: 0,
+            }
+        );
+        assert_eq!(store.snapshot(), after_first);
+        assert_eq!(store.observation_count(&key("h"), 0, 0), 1);
+    }
+
+    #[test]
+    fn merge_conflict_keeps_stored_point_and_counts_it() {
+        let mut source = Store::new(Config::default());
+        counter(&mut source, &key("c"), 10_000, 5.0); // older/lower reading
+        counter(&mut source, &key("c"), 20_000, 60.0);
+        let mut store = Store::new(Config::default());
+        counter(&mut store, &key("c"), 0, 0.0);
+        counter(&mut store, &key("c"), 10_000, 50.0);
+        let report = store.merge_snapshot(&source.snapshot()).unwrap();
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(report.points_added, 1);
+        // Stored 50 wins over incoming 5: increase is 50 + 10, not
+        // 5 + 55 (overwrite) and never goes backwards.
+        approx(store.increase(&key("c"), 0, 20_000).unwrap(), 60.0, 1e-9);
+
+        // Kind mismatch for the whole series: every incoming point is a
+        // conflict, nothing merges.
+        let mut gauge_source = Store::new(Config::default());
+        gauge(&mut gauge_source, &key("c"), 30_000, 1.0);
+        gauge(&mut gauge_source, &key("c"), 40_000, 2.0);
+        let report = store.merge_snapshot(&gauge_source.snapshot()).unwrap();
+        assert_eq!(report.conflicts, 2);
+        assert_eq!(report.points_added, 0);
+        approx(store.increase(&key("c"), 0, 40_000).unwrap(), 60.0, 1e-9);
+    }
+
+    #[test]
+    fn merge_corrupt_snapshot_is_atomic() {
+        let mut source = Store::new(Config::default());
+        counter(&mut source, &key("c"), 0, 10.0);
+        let good = source.snapshot();
+
+        let mut store = Store::new(Config::default());
+        counter(&mut store, &key("existing"), 0, 1.0);
+        let before = store.snapshot();
+
+        let mut truncated = good.clone();
+        truncated.truncate(good.len() - 1);
+        // Truncation surfaces as Truncated or, when a count no longer
+        // fits the remaining bytes, TooLarge -- restore's existing
+        // kinds; either way nothing is merged.
+        assert!(matches!(
+            store.merge_snapshot(&truncated),
+            Err(SnapshotError::Truncated | SnapshotError::TooLarge(_))
+        ));
+        let mut bad_version = good.clone();
+        bad_version[4] = SNAPSHOT_VERSION + 1;
+        assert_eq!(
+            store.merge_snapshot(&bad_version),
+            Err(SnapshotError::UnsupportedVersion(SNAPSHOT_VERSION + 1))
+        );
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(
+            store.merge_snapshot(&trailing),
+            Err(SnapshotError::TrailingBytes)
+        );
+        assert_eq!(store.merge_snapshot(b"nope"), Err(SnapshotError::BadMagic));
+        // Nothing changed through any of the failures.
+        assert_eq!(store.snapshot(), before);
+    }
+
+    #[test]
+    fn merge_enforces_series_label_point_and_bucket_caps() {
+        // Series cap: 1 stored + 3 incoming, cap 2 -> one new series
+        // fits (key order: a before b before c), the rest drop counted.
+        let config = Config {
+            max_series: 2,
+            ..Config::default()
+        };
+        let mut source = Store::new(Config::default());
+        for name in ["a", "b", "c"] {
+            counter(&mut source, &key(name), 0, 1.0);
+            counter(&mut source, &key(name), 1_000, 2.0);
+        }
+        let mut store = Store::new(config);
+        counter(&mut store, &key("z"), 0, 9.0);
+        let report = store.merge_snapshot(&source.snapshot()).unwrap();
+        assert_eq!(report.series_added, 1);
+        assert_eq!(report.series_dropped, 2);
+        assert_eq!(report.points_added, 2);
+        assert_eq!(report.dropped, 4);
+        assert_eq!(store.series_count(), 2);
+        assert!(store.increase(&key("a"), 0, 1_000).is_some());
+        assert!(store.increase(&key("b"), 0, 1_000).is_none());
+
+        // Label cap: a snapshot taken under looser caps drops the
+        // over-labelled series instead of rejecting the whole merge.
+        let config = Config {
+            max_labels: 1,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let mut source = Store::new(Config::default());
+        let two_labels = SeriesKey::new(
+            "m",
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ],
+        )
+        .unwrap();
+        counter(&mut source, &two_labels, 0, 1.0);
+        counter(&mut source, &key("ok"), 0, 1.0);
+        let report = store.merge_snapshot(&source.snapshot()).unwrap();
+        assert_eq!(report.series_added, 1);
+        assert_eq!(report.series_dropped, 1);
+        assert_eq!(report.dropped, 1);
+
+        // Per-series point cap and histogram bucket cap.
+        let config = Config {
+            max_points_per_series: 2,
+            max_histogram_time_buckets_per_series: 1,
+            ..Config::default()
+        };
+        let mut store = Store::new(config);
+        let mut source = Store::new(Config::default());
+        for ts in [0, 1_000, 2_000] {
+            counter(&mut source, &key("c"), ts, ts as f64);
+        }
+        source.observe(key("h"), 0, 0.02).unwrap();
+        source.observe(key("h"), 60_000, 0.02).unwrap();
+        let report = store.merge_snapshot(&source.snapshot()).unwrap();
+        assert_eq!(report.points_added, 2);
+        assert_eq!(report.histogram_buckets_added, 1);
+        assert_eq!(report.dropped, 2);
+    }
+
+    #[test]
+    fn merged_counter_queries_match_direct_ingest_across_a_reset() {
+        // The reset (160 -> 30) exists only in the incoming snapshot.
+        let points = [(0, 100.0), (10_000, 160.0), (20_000, 30.0), (30_000, 45.0)];
+        let mut direct = Store::new(Config::default());
+        for (ts, value) in points {
+            counter(&mut direct, &key("c"), ts, value);
+        }
+        let mut source = Store::new(Config::default());
+        for (ts, value) in &points[1..] {
+            counter(&mut source, &key("c"), *ts, *value);
+        }
+        let mut merged = Store::new(Config::default());
+        counter(&mut merged, &key("c"), 0, 100.0);
+        counter(&mut merged, &key("c"), 10_000, 160.0);
+        merged.merge_snapshot(&source.snapshot()).unwrap();
+
+        assert_eq!(
+            merged.increase(&key("c"), 0, 30_000),
+            direct.increase(&key("c"), 0, 30_000)
+        );
+        assert_eq!(
+            merged.rate(&key("c"), 0, 30_000),
+            direct.rate(&key("c"), 0, 30_000)
+        );
+        // 60 (pre-reset) + 30 (reset climb) + 15 = 105.
+        approx(merged.increase(&key("c"), 0, 30_000).unwrap(), 105.0, 1e-9);
+    }
+
+    #[test]
+    fn merge_histogram_bucket_conflict_keeps_stored_counts() {
+        let mut source = Store::new(Config::default());
+        source.observe(key("h"), 0, 0.02).unwrap();
+        source.observe(key("h"), 0, 0.02).unwrap();
+        let mut store = Store::new(Config::default());
+        store.observe(key("h"), 0, 0.02).unwrap();
+        // Same bucket start, different counts: conflict, not summed --
+        // summing would double-count a re-push.
+        let report = store.merge_snapshot(&source.snapshot()).unwrap();
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(report.histogram_buckets_added, 0);
+        assert_eq!(store.observation_count(&key("h"), 0, 0), 1);
     }
 }
