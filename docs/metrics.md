@@ -170,8 +170,15 @@ changing queries:
   none of them. Empty-name and duplicate-label rejections happen in
   `SeriesKey::new`, before a sample reaches the store, so the caller
   reports those through `Store::record_key_rejection` to count them the
-  same way. Exposing the counters as ingested series or over a transport
-  is not done here; reading them is the caller's job.
+  same way. For a transport or series consumer,
+  `Store::rejection_counter_samples(timestamp_ms)` (or
+  `RejectionCounters::samples`) returns them as ordinary counter
+  samples: metric `fleetr_metrics_ingest_rejections_total`, one series
+  per reason distinguished by a `reason` label with stable snake_case
+  values, in field order, zero counters included so every reason series
+  exists before its first rejection. Re-ingesting the same snapshot at
+  the same timestamp replaces points instead of double-counting. The
+  transport wiring itself is not done here.
 
 ## Query surface
 
@@ -250,8 +257,11 @@ the planner to file in their repos; none are implemented here.
    per-reason rejection counters (one per `IngestError` variant) on the
    store, readable via `Store::rejection_counters()`, with
    key-construction rejections reported via `record_key_rejection`, so
-   cap hits are visible instead of silent. Exposing them as series or
-   over a transport remains for a later child if a consumer needs it.
+   cap hits are visible instead of silent, and exposed as counter
+   samples (`fleetr_metrics_ingest_rejections_total{reason=...}`, zeros
+   included) via `rejection_counter_samples` for transport/series
+   consumers. Wiring those samples over a transport remains for a later
+   child if a consumer needs it.
 3. **Agent metrics collection and push** — fleetr-agent (companion in
    fleetr for wiring). Scope: per-Pod CPU/memory/restart counters and
    gauges, 15s batched push, producer-side buffering across partitions.

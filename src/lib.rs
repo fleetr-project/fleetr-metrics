@@ -172,8 +172,10 @@ impl std::error::Error for IngestError {}
 /// exhaustive). Counters only ever increase, are never reset by
 /// [`Store::compact`], and survive series being dropped, so a producer
 /// that keeps hitting a cap stays visible after its series churn away.
-/// Read them with [`Store::rejection_counters`]; exposing them as
-/// ingested series or over a transport is out of scope here.
+/// Read them with [`Store::rejection_counters`], or as ordinary counter
+/// samples with [`RejectionCounters::samples`] /
+/// [`Store::rejection_counter_samples`] for a transport or another
+/// store; the transport wiring itself is out of scope here.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RejectionCounters {
     pub empty_name: u64,
@@ -188,7 +190,65 @@ pub struct RejectionCounters {
     pub histogram_time_bucket_limit: u64,
 }
 
+/// Metric name of the counter samples [`RejectionCounters::samples`]
+/// produces, one series per rejection reason, distinguished by the
+/// `reason` label.
+pub const REJECTION_COUNTERS_METRIC: &str = "fleetr_metrics_ingest_rejections_total";
+
 impl RejectionCounters {
+    /// These counters as ordinary counter samples at `timestamp_ms`, for
+    /// a transport or series consumer that only speaks [`Sample`]s.
+    ///
+    /// One sample per [`IngestError`] variant, always all ten — zero
+    /// counters are included, so a consumer sees every reason series
+    /// exist (and can compute a zero rate) instead of a series appearing
+    /// only after its first rejection. Order is deterministic: the
+    /// field order of this struct. Every sample has kind
+    /// [`Kind::Counter`], name [`REJECTION_COUNTERS_METRIC`], and a
+    /// single `reason` label whose value is the stable snake_case field
+    /// name (`empty_name`, `duplicate_label`, `too_many_labels`,
+    /// `non_finite_value`, `negative_counter`, `negative_observation`,
+    /// `kind_mismatch`, `cardinality_limit`, `point_limit`,
+    /// `histogram_time_bucket_limit`), so the samples ingest into a
+    /// default-config [`Store`] without rejection. Values are the
+    /// cumulative counts as `f64`, so a count above 2^53 would lose
+    /// integer precision, as with any counter sample.
+    ///
+    /// Ingesting the same snapshot twice at the same timestamp does not
+    /// double-count: counter redelivery at an already-stored timestamp
+    /// replaces that point (see [`Store::ingest`]).
+    pub fn samples(&self, timestamp_ms: i64) -> Vec<Sample> {
+        [
+            ("empty_name", self.empty_name),
+            ("duplicate_label", self.duplicate_label),
+            ("too_many_labels", self.too_many_labels),
+            ("non_finite_value", self.non_finite_value),
+            ("negative_counter", self.negative_counter),
+            ("negative_observation", self.negative_observation),
+            ("kind_mismatch", self.kind_mismatch),
+            ("cardinality_limit", self.cardinality_limit),
+            ("point_limit", self.point_limit),
+            (
+                "histogram_time_bucket_limit",
+                self.histogram_time_bucket_limit,
+            ),
+        ]
+        .into_iter()
+        .map(|(reason, count)| Sample {
+            // The name and the single label are non-empty constants, so
+            // key construction cannot fail here.
+            key: SeriesKey::new(
+                REJECTION_COUNTERS_METRIC,
+                vec![("reason".to_string(), reason.to_string())],
+            )
+            .expect("constant metric name and label are valid"),
+            kind: Kind::Counter,
+            timestamp_ms,
+            value: count as f64,
+        })
+        .collect()
+    }
+
     /// Total rejections across every reason. Saturates at `u64::MAX`,
     /// matching `record`: the fields are public, so a caller can
     /// construct counters whose plain sum would overflow even though a
@@ -432,6 +492,13 @@ impl Store {
     /// through [`Store::record_key_rejection`].
     pub fn rejection_counters(&self) -> RejectionCounters {
         self.rejections
+    }
+
+    /// This store's rejection counters as counter samples at
+    /// `timestamp_ms`; see [`RejectionCounters::samples`] for the metric
+    /// name, `reason` label values, order, and the zero-inclusion rule.
+    pub fn rejection_counter_samples(&self, timestamp_ms: i64) -> Vec<Sample> {
+        self.rejections.samples(timestamp_ms)
     }
 
     /// Count a [`SeriesKey::new`] rejection against this store. That
@@ -2374,6 +2441,101 @@ mod tests {
         // A subsequent accepted sample still increments nothing.
         gauge(&mut store, &key("g"), 1_000, 2.0);
         assert_eq!(store.rejection_counters(), expected);
+    }
+
+    #[test]
+    fn rejection_counter_samples_are_stable_and_ingest_idempotently() {
+        // Distinct value per field, including zeros, so a swapped reason
+        // label, a wrong order, or dropped zero counters all fail here.
+        let counters = RejectionCounters {
+            empty_name: 0,
+            duplicate_label: 1,
+            too_many_labels: 2,
+            non_finite_value: 3,
+            negative_counter: 0,
+            negative_observation: 5,
+            kind_mismatch: 6,
+            cardinality_limit: 7,
+            point_limit: 8,
+            histogram_time_bucket_limit: 9,
+        };
+        let samples = counters.samples(1_000);
+        let got: Vec<(&str, f64)> = samples
+            .iter()
+            .map(|s| {
+                assert_eq!(s.key.name(), REJECTION_COUNTERS_METRIC);
+                assert_eq!(s.kind, Kind::Counter);
+                assert_eq!(s.timestamp_ms, 1_000);
+                assert_eq!(s.key.labels().len(), 1);
+                assert_eq!(s.key.labels()[0].0, "reason");
+                (s.key.labels()[0].1.as_str(), s.value)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("empty_name", 0.0),
+                ("duplicate_label", 1.0),
+                ("too_many_labels", 2.0),
+                ("non_finite_value", 3.0),
+                ("negative_counter", 0.0),
+                ("negative_observation", 5.0),
+                ("kind_mismatch", 6.0),
+                ("cardinality_limit", 7.0),
+                ("point_limit", 8.0),
+                ("histogram_time_bucket_limit", 9.0),
+            ]
+        );
+
+        // The samples ingest into a fresh default store without
+        // rejection, and re-ingesting the same snapshot at the same
+        // timestamp replaces points instead of double-counting: a later
+        // snapshot's increase is measured from the original values.
+        let mut consumer = Store::new(Config::default());
+        for sample in counters.samples(1_000) {
+            consumer.ingest(sample).unwrap();
+        }
+        for sample in counters.samples(1_000) {
+            consumer.ingest(sample).unwrap();
+        }
+        assert_eq!(consumer.series_count(), 10);
+        assert_eq!(consumer.rejection_counters().total(), 0);
+        let later = RejectionCounters {
+            point_limit: 11,
+            ..counters
+        };
+        for sample in later.samples(2_000) {
+            consumer.ingest(sample).unwrap();
+        }
+        let point_limit = labeled(REJECTION_COUNTERS_METRIC, "reason", "point_limit");
+        approx(
+            consumer.increase(&point_limit, 0, 2_000).unwrap(),
+            3.0,
+            1e-9,
+        );
+        let empty_name = labeled(REJECTION_COUNTERS_METRIC, "reason", "empty_name");
+        approx(consumer.increase(&empty_name, 0, 2_000).unwrap(), 0.0, 1e-9);
+
+        // The store-level accessor reports the store's own counters.
+        let mut store = Store::new(Config::default());
+        assert!(store
+            .ingest(Sample {
+                key: key("m"),
+                kind: Kind::Counter,
+                timestamp_ms: 0,
+                value: -1.0,
+            })
+            .is_err());
+        let from_store = store.rejection_counter_samples(500);
+        assert_eq!(from_store, store.rejection_counters().samples(500));
+        assert_eq!(
+            from_store
+                .iter()
+                .find(|s| s.key.labels()[0].1 == "negative_counter")
+                .unwrap()
+                .value,
+            1.0
+        );
     }
 
     #[test]
